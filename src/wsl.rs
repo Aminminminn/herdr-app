@@ -1197,3 +1197,6 @@ mod tests {
         );
     }
 }
+
+// The app running inside WSL (WSLg) is in `wslg`: its items are reachable as `wsl::` too.
+pub use crate::wslg::*;

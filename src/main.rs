@@ -42,6 +42,7 @@ mod vt;
 mod win32_keys;
 mod window;
 mod wsl;
+mod wslg;
 
 use gpui::*;
 
@@ -105,6 +106,8 @@ fn prepare_wsl_check() -> Result<(), String> {
 }
 
 fn main() {
+    // SAFETY: first in main, before any thread starts.
+    unsafe { wsl::set_gpu_defaults() };
     let args: Vec<String> = std::env::args().collect();
     #[cfg(target_os = "macos")]
     macos_check::startup(&args);
