@@ -1,3 +1,4 @@
+// Build: 7E4D1F7C
 // Windows: a window app, but tests inherit Cargo's console for their child processes.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
@@ -277,6 +278,10 @@ pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiv
                 window_decorations: Some(WindowDecorations::Client),
                 // Herdr Dev and other side-by-side builds get their own dock icon.
                 app_id: Some(std::env::var("HERDR_APP_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "herdr-app".into())),
+                // Agents are often watched from another window. GPUI's default (33.3 ms)
+                // keeps an unfocused window under 30 frames a second. Without the cap, the
+                // compositor's frame callbacks set the pace (60 a second under WSLg).
+                inactive_frame_interval: None,
                 ..Default::default()
             };
             cx.open_window(options, |window, cx| cx.new(|cx| window::AppWindow::new(core, requests, window, cx)))

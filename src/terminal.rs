@@ -1,5 +1,6 @@
 //! A pane showing one core terminal: bytes in from the core, frames drawn
 //! with GPUI, keys and mouse encoded by libghostty-vt and sent back.
+// Build: 7E4D1F7C
 
 mod drag_paths;
 
@@ -241,6 +242,12 @@ pub struct TerminalView {
     _render_hold: Option<(Instant, Task<()>)>,
     _reader: Option<Task<()>>,
 }
+
+/// The wait from the first new output to the frame that shows it. Zero: output waits
+/// only for the window's next frame, and GPUI draws one frame per compositor callback,
+/// so panes printing out of step still share frames. A timer added its own delay to the
+/// callback's: 33 ms stayed under 30 frames a second, 16 ms near 35.
+const OUTPUT_TICK: Duration = Duration::ZERO;
 
 thread_local! {
     /// Terminals with output waiting for the next tick of the output clock.
@@ -704,7 +711,7 @@ impl TerminalView {
         open
     }
 
-    /// Output is drawn on a shared clock (~30 a second), so panes printing
+    /// Output is drawn on a shared clock (`OUTPUT_TICK`), so panes printing
     /// out of step share window frames; right after typing, at once.
     fn redraw_soon(&self, cx: &mut Context<Self>) {
         if self.typed_at.get().is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
@@ -721,7 +728,7 @@ impl TerminalView {
         });
         if start {
             cx.spawn(async |_, cx| {
-                cx.background_executor().timer(Duration::from_millis(33)).await;
+                cx.background_executor().timer(OUTPUT_TICK).await;
                 cx.update(flush_output_clock);
             })
             .detach();
@@ -6132,11 +6139,10 @@ mod tests {
     }
 
     #[gpui::test]
-    fn flush_output_clock_notifies_pending_terminals_before_the_33ms_timer(cx: &mut gpui::TestAppContext) {
+    fn flush_output_clock_notifies_pending_terminals_before_the_output_tick(cx: &mut gpui::TestAppContext) {
         use gpui::*;
         use std::cell::Cell;
         use std::rc::Rc;
-        use std::time::Duration;
 
         let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 5), cx));
         let notifies = Rc::new(Cell::new(0usize));
@@ -6155,15 +6161,15 @@ mod tests {
             terminal.mark_shown();
             assert!(terminal.ingest([crate::hc::Stream::Data(b"hello output\r\n".to_vec())], cx));
         });
-        assert_eq!(notifies.get(), 0, "output clock batches notifications until 33ms elapses");
+        assert_eq!(notifies.get(), 0, "output clock batches notifications until the tick elapses");
 
         cx.update(super::flush_output_clock);
         cx.run_until_parked();
-        assert_eq!(notifies.get(), 1, "flushing output clock must notify immediately before 33ms");
+        assert_eq!(notifies.get(), 1, "flushing output clock must notify immediately, before the tick");
 
-        cx.executor().advance_clock(Duration::from_millis(33));
+        cx.executor().advance_clock(super::OUTPUT_TICK);
         cx.run_until_parked();
-        assert_eq!(notifies.get(), 1, "subsequent 33ms tick must not emit a duplicate notification");
+        assert_eq!(notifies.get(), 1, "the following tick must not emit a duplicate notification");
     }
 
     fn bidi_cell(text: &str) -> crate::vt::Cell {
