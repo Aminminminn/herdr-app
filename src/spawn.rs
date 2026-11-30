@@ -5,15 +5,38 @@
 use std::ffi::OsStr;
 use std::process::Command;
 
+/// What Claude Code sets for the programs it starts, to mark them as part of its
+/// session. When Claude Code starts the app, the core it starts would hand them to
+/// every terminal, and the agents there would run as parts of that session (no
+/// transcripts). User settings such as `CLAUDE_CONFIG_DIR` are not in the list.
+const SESSION_MARKERS: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_HOST_HTTP_PROXY_PORT",
+    "CLAUDE_CODE_HOST_SOCKS_PROXY_PORT",
+    "CLAUDE_CODE_TMPDIR",
+    "CLAUDE_TMPDIR",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
+];
+
 pub fn command(program: impl AsRef<OsStr>) -> Command {
-    // The app's own GPU settings (WSL) stay out of the core and its terminals.
+    // The app's own GPU settings (WSL) and the session markers of whatever started
+    // the app stay out of the core and its terminals.
     command_without(program, crate::wsl::gpu_defaults_set_by_app())
 }
 
 fn command_without(program: impl AsRef<OsStr>, removed: &[&str]) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(program);
-    for key in removed {
+    for key in removed.iter().chain(SESSION_MARKERS) {
         cmd.env_remove(key);
     }
     #[cfg(windows)]
@@ -52,9 +75,18 @@ mod tests {
     fn variables_the_app_set_stay_out_of_the_programs_it_starts() {
         let cmd = super::command_without("true", &["GALLIUM_DRIVER", "vblank_mode"]);
         let removed: Vec<_> = cmd.get_envs().filter(|(_, value)| value.is_none()).map(|(key, _)| key.to_owned()).collect();
-        assert_eq!(removed.len(), 2);
+        assert_eq!(removed.len(), 2 + super::SESSION_MARKERS.len());
         assert!(removed.iter().any(|key| key == "GALLIUM_DRIVER"));
         assert!(removed.iter().any(|key| key == "vblank_mode"));
-        assert_eq!(super::command_without("true", &[]).get_envs().count(), 0);
+    }
+
+    #[test]
+    fn claude_code_session_markers_stay_out_but_user_settings_stay_in() {
+        let cmd = super::command_without("true", &[]);
+        let removed: Vec<_> = cmd.get_envs().filter(|(_, value)| value.is_none()).map(|(key, _)| key.to_owned()).collect();
+        for marker in ["CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_MESSAGING_TOKEN"] {
+            assert!(removed.iter().any(|key| key == marker), "{marker} must stay out");
+        }
+        assert!(!removed.iter().any(|key| key == "CLAUDE_CONFIG_DIR"), "a user setting must stay in");
     }
 }
