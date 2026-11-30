@@ -919,11 +919,16 @@ impl TerminalView {
     /// Text as a paste; copied files (Finder, a clipboard manager's image) as
     /// if dropped; an image alone (a screenshot) as Ctrl+V pastes it.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else { return };
+        let started = Instant::now();
+        let item = cx.read_from_clipboard();
+        // Diagnosis, at info level: a slow paste waits here, on the clipboard owner.
+        tracing::info!("paste: clipboard read in {} ms", started.elapsed().as_millis());
+        let Some(item) = item else { return };
         if let Some(paths) = copied_files(&item) {
             self.dropped(paths, cx);
         } else if let Some(text) = item.text() {
             let bytes = self.grid.borrow().vt.paste_bytes(&text);
+            tracing::info!("paste: {} bytes to the terminal", bytes.len());
             self.send(&bytes);
         } else if item.entries().iter().any(|e| matches!(e, ClipboardEntry::Image(_))) {
             self.paste_image(cx);
@@ -935,7 +940,14 @@ impl TerminalView {
         if self.send_image(cx) {
             return;
         }
-        let text = if cfg!(windows) { cx.read_from_clipboard().and_then(|c| c.text()) } else { None };
+        let started = Instant::now();
+        let text = if ctrl_v_pastes_text() { cx.read_from_clipboard().and_then(|c| c.text()) } else { None };
+        // Diagnosis, at info level: a slow Ctrl+V waits here, on the clipboard owner.
+        tracing::info!(
+            "ctrl-v: clipboard read in {} ms, {}",
+            started.elapsed().as_millis(),
+            if text.is_some() { "text pasted" } else { "key sent" }
+        );
         let bytes = paste_image_fallback(&mut self.grid.borrow_mut().vt, text.as_deref());
         if let Some(bytes) = bytes {
             self.send(&bytes);
@@ -1911,9 +1923,16 @@ fn fallback_icon(text: &str, font: &Font, ts: &gpui::TextSystem) -> Option<IconG
     icon_glyph(c)
 }
 
+/// Whether Ctrl+V pastes clipboard text (and sends the key only without text): on
+/// Windows, and under WSL, where people copy in Windows and expect Windows Terminal's
+/// Ctrl+V. A copied image has no text, so programs still get the key for it.
+fn ctrl_v_pastes_text() -> bool {
+    cfg!(windows) || crate::wsl::is_wsl()
+}
+
 fn paste_image_fallback(vt: &mut vt::Vt, text: Option<&str>) -> Option<Vec<u8>> {
     // Windows console programs expect the terminal to paste clipboard text.
-    if cfg!(windows) && let Some(text) = text {
+    if ctrl_v_pastes_text() && let Some(text) = text {
         return Some(vt.paste_bytes(text));
     }
     let keystroke = Keystroke::parse("ctrl-v").ok()?;
@@ -5765,7 +5784,7 @@ mod tests {
         for bracketed in [false, true] {
             vt.write(if bracketed { b"\x1b[?2004h" } else { b"\x1b[?2004l" });
             let bytes = super::paste_image_fallback(&mut vt, Some("paste-probe")).unwrap();
-            let expected = if cfg!(windows) { vt.paste_bytes("paste-probe") } else { vec![0x16] };
+            let expected = if super::ctrl_v_pastes_text() { vt.paste_bytes("paste-probe") } else { vec![0x16] };
             assert_eq!(bytes, expected);
         }
     }

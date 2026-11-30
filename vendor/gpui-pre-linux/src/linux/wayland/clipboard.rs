@@ -1,3 +1,4 @@
+// Build: 7E4D1F7C
 use std::{
     fs::File,
     io::{ErrorKind, Write},
@@ -86,7 +87,24 @@ impl<T: ReceiveData> DataOffer<T> {
 
         connection.flush().unwrap();
 
-        match read_fd_with_timeout(fd, PIPE_READ_TIMEOUT) {
+        // Diagnosis: the time to the first data and to the end of the pipe, at info level.
+        let started = std::time::Instant::now();
+        let mut poll_fds = [filedescriptor::pollfd {
+            fd: fd.as_raw_fd(),
+            events: filedescriptor::POLLIN,
+            revents: 0,
+        }];
+        let _ = filedescriptor::poll(&mut poll_fds, Some(PIPE_READ_TIMEOUT));
+        let first_data = started.elapsed();
+        let result = read_fd_with_timeout(fd, PIPE_READ_TIMEOUT);
+        log::info!(
+            "clipboard read {mime_type}: first data after {} ms, end after {} ms, {} bytes",
+            first_data.as_millis(),
+            started.elapsed().as_millis(),
+            result.as_ref().map_or(0, Vec::len),
+        );
+
+        match result {
             Ok(bytes) => Some(bytes),
             Err(err) => {
                 log::error!("error reading clipboard pipe: {err:?}");
