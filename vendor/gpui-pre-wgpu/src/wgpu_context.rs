@@ -463,10 +463,20 @@ impl WgpuContext {
                 .using_resolution(adapter.limits())
                 .using_alignment(adapter.limits())
         };
+        // An adapter without compute shaders or vertex-stage storage buffers (OpenGL ES 3.0,
+        // such as Mesa's d3d12 driver under WSLg) cannot meet `downlevel_defaults()`.
+        // It gets the WebGL2 limits, and the renderer reads instance data from a texture.
         #[cfg(not(target_family = "wasm"))]
-        let required_limits = wgpu::Limits::downlevel_defaults()
-            .using_resolution(adapter.limits())
-            .using_alignment(adapter.limits());
+        let required_limits = if needs_instance_texture(
+            &adapter.limits(),
+            adapter.get_downlevel_capabilities().flags,
+        ) {
+            wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            wgpu::Limits::downlevel_defaults()
+        }
+        .using_resolution(adapter.limits())
+        .using_alignment(adapter.limits());
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -739,7 +749,9 @@ impl WgpuContext {
     }
 
     pub fn uses_webgl_instance_data(&self) -> bool {
-        matches!(self.backend, WgpuBackend::Gl) && cfg!(target_family = "wasm")
+        // A native device that `create_device` made with the WebGL2 limits has no storage buffers.
+        (matches!(self.backend, WgpuBackend::Gl) && cfg!(target_family = "wasm"))
+            || self.device.limits().max_storage_buffers_per_shader_stage == 0
     }
 
     pub fn supports_dual_source_blending(&self) -> bool {
@@ -779,9 +791,38 @@ fn parse_pci_id(id: &str) -> anyhow::Result<u32> {
     u32::from_str_radix(id, 16).context("parsing PCI ID as hex")
 }
 
+/// Whether an adapter lacks the compute shaders or the vertex-stage storage buffers
+/// that `downlevel_defaults()` and the storage-buffer shaders need.
+#[cfg(not(target_family = "wasm"))]
+fn needs_instance_texture(limits: &wgpu::Limits, flags: wgpu::DownlevelFlags) -> bool {
+    !flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        || !flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
+        || limits.max_storage_buffers_per_shader_stage == 0
+        || limits.max_compute_workgroups_per_dimension == 0
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DeviceErrorState, parse_pci_id};
+    use super::{DeviceErrorState, needs_instance_texture, parse_pci_id};
+
+    #[test]
+    fn instance_texture_only_without_compute_or_vertex_storage() {
+        let all = wgpu::DownlevelFlags::all();
+        let full = wgpu::Limits::downlevel_defaults();
+        assert!(!needs_instance_texture(&full, all));
+        assert!(needs_instance_texture(
+            &wgpu::Limits::downlevel_webgl2_defaults(),
+            all
+        ));
+        assert!(needs_instance_texture(
+            &full,
+            all.difference(wgpu::DownlevelFlags::VERTEX_STORAGE)
+        ));
+        assert!(needs_instance_texture(
+            &full,
+            all.difference(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        ));
+    }
 
     #[test]
     fn device_errors_are_observed_independently() {
