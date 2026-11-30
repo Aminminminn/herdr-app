@@ -17,7 +17,7 @@ mod x11;
 mod xdg_desktop_portal;
 
 pub use dispatcher::*;
-pub(crate) use display_connection::{Backend, DisplayConnection, select_backend};
+pub(crate) use display_connection::{Backend, ClipboardRead, DisplayConnection, select_backend};
 pub(crate) use headless::*;
 pub(crate) use keyboard::*;
 pub(crate) use platform::*;

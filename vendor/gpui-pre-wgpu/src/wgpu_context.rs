@@ -500,16 +500,15 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
-        // Under WSL (/dev/dxg is the Windows GPU), Mesa's Vulkan drivers are CPU-only, and
-        // loading them took about 600 ms at startup; OpenGL on Mesa's d3d12 driver reaches
-        // the GPU. WGPU_BACKEND (e.g. "vulkan,gl") overrides the choice.
-        let default_backends = if std::path::Path::new("/dev/dxg").exists() {
-            wgpu::Backends::GL
-        } else {
-            wgpu::Backends::VULKAN | wgpu::Backends::GL
-        };
+        // WGPU_BACKEND (e.g. "gl", which the app sets under WSL) picks among Vulkan and
+        // OpenGL. A value that names neither of them is ignored.
+        let supported = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+        let backends = wgpu::Backends::from_env()
+            .map(|backends| backends & supported)
+            .filter(|backends| !backends.is_empty())
+            .unwrap_or(supported);
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::from_env().unwrap_or(default_backends),
+            backends,
             flags: wgpu::InstanceFlags::default(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),

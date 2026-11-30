@@ -2,20 +2,20 @@
 
 ## [Unreleased]
 
-### Added
-- Open links in the Windows browser, and files and folders in Windows, in front of Herdr, under WSL.
-- Open Windows paths such as `C:\Users\...` in terminal output with Ctrl+click under WSL.
-- Follow the Windows light or dark theme with the "system" appearance under WSL.
-
-### Changed
-- Draw on the Windows GPU under WSL, with nothing to set.
-- Paste the clipboard text with Ctrl+V under WSL, as in Windows Terminal.
-- Start about 0.8 s faster under WSL.
-- Draw terminal output and windows without focus up to the display rate, about twice as often as before.
+### New
+- Under WSL (Windows Subsystem for Linux):
+  - Links open in the Windows browser, and folders and files in Windows, in front of Herdr. Explorer shows scripts and programs instead of running them.
+  - Ctrl+click opens Windows paths in terminal output: `C:\src\App.cs(10,5)`, `"C:\Program Files\..."` in quotes, or `\\wsl.localhost\...`.
+  - The "system" appearance follows the light or dark theme of Windows, at once when you come back to Herdr.
+  - Fonts installed in Windows, such as Cascadia Code, work when your settings name them.
+  - Herdr draws on the Windows GPU with nothing to set, and starts about 0.8 s faster.
+  - Ctrl+V pastes clipboard text at a prompt, as in Windows Terminal. Full-screen programs such as vim still get Ctrl+V.
+- Terminal output and windows without focus draw up to the display rate, about twice as often as before. On battery, windows without focus keep the old rate.
 
 ### Fixed
-- Fix drawing on the CPU instead of the GPU when the GPU offers only OpenGL ES 3.0.
-- Fix agents in Herdr losing their transcripts when Claude Code started Herdr.
+- Herdr draws on the GPU, not on the CPU, when the GPU offers only OpenGL ES 3.0.
+- Agents in Herdr keep their transcripts when Claude Code started Herdr.
+- On Linux with Wayland, a slow clipboard no longer freezes the window when you paste. Keys you type meanwhile come after the pasted text.
 
 ## [0.1.20] - 2026-12-03
 

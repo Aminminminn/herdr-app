@@ -1,4 +1,3 @@
-// Build: 7E4D1F7C
 use std::{
     fs::File,
     io::{ErrorKind, Write},
@@ -6,11 +5,14 @@ use std::{
 };
 
 use calloop::{LoopHandle, PostAction};
-use filedescriptor::Pipe;
+use filedescriptor::{FileDescriptor, Pipe};
 use strum::IntoEnumIterator;
-use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
+use wayland_client::{
+    Connection, Proxy, backend::ObjectId, protocol::wl_data_offer::WlDataOffer,
+};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
+use crate::linux::ClipboardRead;
 use crate::linux::platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
 use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 
@@ -78,6 +80,11 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 
     fn read_bytes(&self, connection: &Connection, mime_type: &str) -> Option<Vec<u8>> {
+        read_pipe(self.receive(connection, mime_type), mime_type)
+    }
+
+    /// Asks the clipboard's owner for `mime_type`: the pipe it writes the data to.
+    fn receive(&self, connection: &Connection, mime_type: &str) -> FileDescriptor {
         let pipe = Pipe::new().unwrap();
         self.inner.receive_data(mime_type.to_string(), unsafe {
             BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
@@ -86,53 +93,20 @@ impl<T: ReceiveData> DataOffer<T> {
         drop(pipe.write);
 
         connection.flush().unwrap();
-
-        // Diagnosis: the time to the first data and to the end of the pipe, at info level.
-        let started = std::time::Instant::now();
-        let mut poll_fds = [filedescriptor::pollfd {
-            fd: fd.as_raw_fd(),
-            events: filedescriptor::POLLIN,
-            revents: 0,
-        }];
-        let _ = filedescriptor::poll(&mut poll_fds, Some(PIPE_READ_TIMEOUT));
-        let first_data = started.elapsed();
-        let result = read_fd_with_timeout(fd, PIPE_READ_TIMEOUT);
-        log::info!(
-            "clipboard read {mime_type}: first data after {} ms, end after {} ms, {} bytes",
-            first_data.as_millis(),
-            started.elapsed().as_millis(),
-            result.as_ref().map_or(0, Vec::len),
-        );
-
-        match result {
-            Ok(bytes) => Some(bytes),
-            Err(err) => {
-                log::error!("error reading clipboard pipe: {err:?}");
-                None
-            }
-        }
+        fd
     }
 
-    fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
-        let mime_type = self.mime_types.iter().find(|&mime_type| {
+    fn text_mime_type(&self) -> Option<&String> {
+        self.mime_types.iter().find(|&mime_type| {
             ALLOWED_TEXT_MIME_TYPES
                 .iter()
                 .any(|&allowed| allowed == mime_type)
-        })?;
-        let bytes = self.read_bytes(connection, mime_type)?;
-        let text_content = match String::from_utf8(bytes) {
-            Ok(content) => content,
-            Err(e) => {
-                log::error!("Failed to convert clipboard content to UTF-8: {}", e);
-                return None;
-            }
-        };
+        })
+    }
 
-        // Normalize the text to unix line endings, otherwise
-        // copying from eg: firefox inserts a lot of blank
-        // lines, and that is super annoying.
-        let result = text_content.replace("\r\n", "\n");
-        Some(ClipboardItem::new_string(result))
+    fn read_text(&self, connection: &Connection) -> Option<ClipboardItem> {
+        let mime_type = self.text_mime_type()?;
+        text_item(self.read_bytes(connection, mime_type)?)
     }
 
     fn read_image(&self, connection: &Connection) -> Option<ClipboardItem> {
@@ -143,13 +117,53 @@ impl<T: ReceiveData> DataOffer<T> {
             }
 
             if let Some(bytes) = self.read_bytes(connection, mime_type) {
-                let id = hash(&bytes);
-                return Some(ClipboardItem {
-                    entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
-                });
+                return Some(image_item(format, bytes));
             }
         }
         None
+    }
+}
+
+/// Reads the data the clipboard's owner writes to `fd`, until it closes the pipe.
+/// It blocks, for at most `PIPE_READ_TIMEOUT` between two parts of the data.
+fn read_pipe(fd: FileDescriptor, mime_type: &str) -> Option<Vec<u8>> {
+    let started = std::time::Instant::now();
+    let result = read_fd_with_timeout(fd, PIPE_READ_TIMEOUT);
+    log::debug!(
+        "clipboard read {mime_type}: {} ms, {} bytes",
+        started.elapsed().as_millis(),
+        result.as_ref().map_or(0, Vec::len),
+    );
+
+    match result {
+        Ok(bytes) => Some(bytes),
+        Err(err) => {
+            log::error!("error reading clipboard pipe: {err:?}");
+            None
+        }
+    }
+}
+
+fn text_item(bytes: Vec<u8>) -> Option<ClipboardItem> {
+    let text_content = match String::from_utf8(bytes) {
+        Ok(content) => content,
+        Err(e) => {
+            log::error!("Failed to convert clipboard content to UTF-8: {}", e);
+            return None;
+        }
+    };
+
+    // Normalize the text to unix line endings, otherwise
+    // copying from eg: firefox inserts a lot of blank
+    // lines, and that is super annoying.
+    let result = text_content.replace("\r\n", "\n");
+    Some(ClipboardItem::new_string(result))
+}
+
+fn image_item(format: ImageFormat, bytes: Vec<u8>) -> ClipboardItem {
+    let id = hash(&bytes);
+    ClipboardItem {
+        entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
     }
 }
 
@@ -224,6 +238,49 @@ impl Clipboard {
 
         self.cached_read = Some(item.clone());
         Some(item)
+    }
+
+    /// `read`, but the wait for the clipboard's owner to write is left to the caller,
+    /// for a background thread: the owner can take seconds (WSLg's bridge to the
+    /// Windows clipboard). Text comes first, else an image. The caller gives the
+    /// result back to `keep_read`, which caches it as `read` does.
+    pub fn start_read(&mut self) -> ClipboardRead {
+        let Some(offer) = self.current_offer.as_ref() else {
+            return ClipboardRead::Done(None);
+        };
+        if let Some(cached) = self.cached_read.clone() {
+            return ClipboardRead::Done(Some(cached));
+        }
+        if offer.has_mime_type(&self.self_mime) {
+            return ClipboardRead::Done(self.contents.clone());
+        }
+        let read: Box<dyn FnOnce() -> Option<ClipboardItem> + Send> =
+            if let Some(mime_type) = offer.text_mime_type().cloned() {
+                let fd = offer.receive(&self.connection, &mime_type);
+                Box::new(move || read_pipe(fd, &mime_type).and_then(text_item))
+            } else if let Some(format) =
+                ImageFormat::iter().find(|format| offer.has_mime_type(format.mime_type()))
+            {
+                let fd = offer.receive(&self.connection, format.mime_type());
+                Box::new(move || {
+                    read_pipe(fd, format.mime_type()).map(|bytes| image_item(format, bytes))
+                })
+            } else {
+                return ClipboardRead::Done(None);
+            };
+        ClipboardRead::Blocking { read, keep: None }
+    }
+
+    /// The clipboard contents that a read starts from.
+    pub fn offer_id(&self) -> Option<ObjectId> {
+        self.current_offer.as_ref().map(|offer| offer.inner.id())
+    }
+
+    /// Caches a finished `start_read` of `offer`, if the clipboard still holds it.
+    pub fn keep_read(&mut self, offer: &ObjectId, item: &Option<ClipboardItem>) {
+        if self.offer_id().as_ref() == Some(offer) && self.cached_read.is_none() {
+            self.cached_read = item.clone();
+        }
     }
 
     pub fn read_primary(&mut self) -> Option<ClipboardItem> {

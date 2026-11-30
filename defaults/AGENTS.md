@@ -346,7 +346,8 @@ Properties any node can have:
   `props()`: `{title, body, level, icon, action, timeout, overlay}` (`timeout`
   is optional). A mod that hands them to the system instead
   (`exec("notify-send", ...)`) closes itself at once
-  with `closeOverlay(props().overlay)`.
+  with `closeOverlay(props().overlay)`. Under WSL, `notify-send` shows nothing:
+  see "Under WSL" in the Mods section for a Windows notification.
 - Colors are theme names (`border`, `accent`, `surface`, ...) or `#rrggbb[aa]`.
 
 A personal terminal menu replaces the whole menu; it doesn't merge items.
@@ -840,8 +841,11 @@ The main ones:
   files, such as Finder's or a clipboard manager's image, as if dropped; an image
   alone as `terminal.paste_image` pastes it), `terminal.paste_image` (Ctrl+V: an
   image, into a terminal on another machine: copied there, its path pasted; on
-  Windows, clipboard text is pasted; otherwise Ctrl+V goes to the program, which
-  reads the clipboard itself). TIFF and BMP clipboard
+  Windows, clipboard text is pasted, and under WSL too, except in a full-screen
+  program such as vim, nano or less; otherwise Ctrl+V goes to the program, which
+  reads the clipboard itself; `"ctrl-v": "terminal"` in the `terminal` section of
+  keys.json always sends Ctrl+V to the program). Keys typed while a paste waits
+  for the clipboard reach the program after the pasted text. TIFF and BMP clipboard
   images are converted to PNG before sending,
   `terminal.send_key {keys, terminal?}` (one key in keys.json syntax, defaulting to
   the focused terminal; requires an attached view and uses the terminal's current
@@ -973,6 +977,8 @@ What's about the user, never a look:
   layout leaves them unset.
 - `font`, `font_size`, `font_weight`, `font_weight_bold`, `ui_font`: used where
   the layout doesn't set its own. Herdr (main) leaves these unset. Bigger panels: `zoom`.
+  Under WSL, a font installed in Windows (Cascadia Code, a Nerd Font) loads when
+  `font` or `ui_font` names it and Linux lacks it.
 - `font_ligatures`: programming ligatures are off by default; set `true` to
   enable them in terminal fonts such as JetBrains Mono and Fira Code. The cursor
   and background changes (including selections) break ligatures so individual cells stay clear.
@@ -1206,6 +1212,41 @@ If all pass, a local terminal uses the usual opener target. A matched file
 from a remote terminal has no opener target. A handler has 30 seconds to
 answer. A load or handler error stops the click, shows a toast and appears in
 `herdr-app status`.
+
+### Under WSL
+
+Ctrl+click opens Windows paths too: `C:\Users\...`, `C:\src\App.cs(10,5)`,
+paths with spaces in quotes (`"C:\Program Files\..."`), and this distribution's
+files as Windows names them (`\\wsl.localhost\Ubuntu\home\...`). Windows opens
+links, folders and files; it shows scripts and programs in their folder instead
+of running them. Mod examples:
+
+- Code files in VS Code (needs VS Code's WSL extension), as `link.js` of a mod
+  with `{"place":"none","link_handlers":[{"kind":"file","pattern":"(?i)\\.(rs|ts|tsx|js|py|go|c|h|cpp|cs|java|md|json|toml|ya?ml)$"}]}`:
+
+  ```js
+  import { exec } from "herdr";
+  export async function handleLink({ link }) {
+    if (!link.path) return "pass";
+    const place = link.line ? `:${link.line}` + (link.column ? `:${link.column}` : "") : "";
+    await exec("code", ["--goto", link.path + place]);
+    return "handled";
+  }
+  ```
+
+- A Windows notification, in place of `notify-send`, which shows nothing under WSL:
+
+  ```js
+  // PowerShell also ends a quoted string at the curly quotes ‘ ’ ‚ ‛: double all of them.
+  const quote = (text) => "'" + String(text).replace(/['‘’‚‛]/g, "$&$&") + "'";
+  await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+    "$m = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime];" +
+    "$xml = $m::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);" +
+    `$xml.GetElementsByTagName('text').Item(0).AppendChild($xml.CreateTextNode(${quote(title)})) > $null;` +
+    `$xml.GetElementsByTagName('text').Item(1).AppendChild($xml.CreateTextNode(${quote(body)})) > $null;` +
+    "$m::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe')" +
+    ".Show([Windows.UI.Notifications.ToastNotification]::new($xml))"]);
+  ```
 
 ### Check before you finish
 

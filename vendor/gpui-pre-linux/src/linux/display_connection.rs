@@ -46,6 +46,18 @@ pub(crate) enum Backend {
     X11,
 }
 
+/// A clipboard read that started on the main thread: its result, or the rest of it,
+/// which waits for the clipboard's owner to write, to run on a background thread.
+pub(crate) enum ClipboardRead {
+    Done(Option<ClipboardItem>),
+    Blocking {
+        read: Box<dyn FnOnce() -> Option<ClipboardItem> + Send>,
+        /// Back on the main thread, keeps the result for the next read of the same
+        /// clipboard contents.
+        keep: Option<Box<dyn FnOnce(&Option<ClipboardItem>)>>,
+    },
+}
+
 /// The display server a `LinuxPlatform` is connected to.
 ///
 /// Every connection follows the same lifecycle, so that switching display modes acquires and
@@ -188,6 +200,17 @@ impl DisplayConnection {
 
     pub(crate) fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         dispatch!(self, connection => connection.read_from_clipboard(), headless => None)
+    }
+
+    /// Starts a clipboard read on the main thread. On Wayland, the wait for the
+    /// clipboard's owner is left to a background thread; X11 reads at once.
+    pub(crate) fn start_clipboard_read(&self) -> ClipboardRead {
+        match self {
+            #[cfg(feature = "wayland")]
+            DisplayConnection::Wayland(connection) => connection.start_clipboard_read(),
+            #[allow(unreachable_patterns)]
+            _ => ClipboardRead::Done(self.read_from_clipboard()),
+        }
     }
 
     #[cfg(any(feature = "wayland", feature = "x11"))]

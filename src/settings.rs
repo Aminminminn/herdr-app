@@ -989,6 +989,40 @@ pub fn load_home_fonts(cx: &mut gpui::App) -> bool {
     true
 }
 
+/// Under WSL, the families of `families` to look for among the fonts installed in
+/// Windows (Windows Terminal's Cascadia Code, a Nerd Font installed in Windows):
+/// the ones this machine lacks and not looked for yet, lowercase. Each family is
+/// looked for once; `crate::wsl::read_windows_fonts` reads them off the UI thread.
+pub fn windows_fonts_to_find(families: &[&str]) -> Vec<String> {
+    static LOOKED_FOR: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    if !crate::wsl::windows_interop() {
+        return Vec::new();
+    }
+    let have = FONTS.lock().unwrap();
+    let mut looked_for = LOOKED_FOR.lock().unwrap();
+    let mut missing = Vec::new();
+    for family in families.iter().map(|family| family.to_lowercase()) {
+        if have.as_ref().is_some_and(|have| !have.contains(&family)) && !looked_for.contains(&family) {
+            looked_for.push(family.clone());
+            missing.push(family);
+        }
+    }
+    missing
+}
+
+/// Adds the fonts read from Windows. True when any was added.
+pub fn add_windows_fonts(fonts: Vec<Vec<u8>>, cx: &mut gpui::App) -> bool {
+    if fonts.is_empty() {
+        return false;
+    }
+    if let Err(e) = cx.text_system().add_fonts(fonts.into_iter().map(std::borrow::Cow::Owned).collect()) {
+        tracing::warn!("fonts from Windows not loaded: {e:#}");
+    }
+    FONTS_ADDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    note_fonts(cx.text_system().all_font_names());
+    true
+}
+
 static FONTS_ADDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many times fonts were added while running: text shaped before may now

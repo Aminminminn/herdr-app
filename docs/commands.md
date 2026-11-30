@@ -374,7 +374,7 @@ No arguments.
 
 ## `terminal.paste_image`
 
-Ctrl+V: the clipboard's image as a file on the focused terminal's machine, when that's another one; on Windows, paste clipboard text; otherwise Ctrl+V goes to the terminal.
+Ctrl+V: the clipboard's image as a file on the focused terminal's machine, when that's another one; on Windows, and under WSL outside full-screen programs (vim, nano, less), paste clipboard text; otherwise Ctrl+V goes to the terminal.
 
 No arguments.
 

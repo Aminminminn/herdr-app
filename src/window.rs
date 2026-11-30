@@ -1,4 +1,3 @@
-// Build: 7E4D1F7C
 //! The window. The chrome (`layouts/<name>.json`) is a tree of the locked
 //! primitives; a `{ "tab": "active" }` block shows the selected
 //! tab's terminals as it arranges them. Every visible part that isn't a
@@ -1084,11 +1083,28 @@ impl AppWindow {
     /// Runs with the shown layout's look (its root node) at the person's zoom.
     fn apply_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_option_projection();
+        crate::wsl::follow_windows_theme(self.person.appearance == settings::Appearance::System);
         // A layout's fonts arrive with its mod: added since the start, they load now.
         if settings::load_home_fonts(cx) {
             mods::note_fonts(cx);
         }
         let s = settings::Settings::compose(&self.person, &self.shown_chrome().look, self.system_dark);
+        // Under WSL: fonts installed in Windows, which Linux does not see. The lookup
+        // takes about 0.5 s, off the UI thread; the look applies again once they load.
+        let wanted = settings::windows_fonts_to_find(&[s.font_family.as_str(), s.ui_font_family.as_str()]);
+        if !wanted.is_empty() {
+            let read = cx.background_executor().spawn(async move { crate::wsl::read_windows_fonts(&wanted) });
+            cx.spawn_in(window, async move |this, cx| {
+                let fonts = read.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if settings::add_windows_fonts(fonts, cx) {
+                        mods::note_fonts(cx);
+                        this.apply_look(window, cx);
+                    }
+                });
+            })
+            .detach();
+        }
         let problems = s.problems();
         if !problems.is_empty() {
             self.report_layout(&problems.join("; "));
@@ -4574,7 +4590,10 @@ impl AppWindow {
         let active = window.is_window_active();
         if active != self.window_active {
             self.window_active = active;
+            crate::terminal::set_window_active(active);
             if active {
+                // Under WSL: the person may come back from Windows' theme settings.
+                crate::wsl::refresh_windows_theme();
                 self.sync(window, cx);
             } else {
                 self.looked.clear();

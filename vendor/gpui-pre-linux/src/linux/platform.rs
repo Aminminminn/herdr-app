@@ -32,11 +32,12 @@ use gpui_util::{ResultExt as _, new_std_command};
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
 use crate::linux::{
-    Backend, DisplayConnection, HeadlessConnection, LinuxDispatcher, PriorityQueueCalloopReceiver,
-    select_backend,
+    Backend, ClipboardRead, DisplayConnection, HeadlessConnection, LinuxDispatcher,
+    PriorityQueueCalloopReceiver, select_backend,
 };
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
+    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, ClipboardReadError,
+    CursorStyle,
     ForegroundExecutor, GraphicalEnvironment, Keymap, Menu, MenuItem, OwnedMenu, PathPromptOptions,
     Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
     PlatformWindow, PowerMode, Result, RunnableVariant, Task, ThermalState, WindowAppearance,
@@ -1178,6 +1179,25 @@ impl Platform for LinuxPlatform {
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         self.connection.borrow().read_from_clipboard()
+    }
+
+    // HERDR: the clipboard's owner can take seconds to write (WSLg's bridge to the
+    // Windows clipboard). On Wayland, that wait runs on a background thread.
+    fn read_from_clipboard_async(&self) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        let read = self.connection.borrow().start_clipboard_read();
+        match read {
+            ClipboardRead::Done(item) => Task::ready(Ok(item)),
+            ClipboardRead::Blocking { read, keep } => {
+                let read = self.background_executor().spawn(async move { read() });
+                self.foreground_executor().spawn(async move {
+                    let item = read.await;
+                    if let Some(keep) = keep {
+                        keep(&item);
+                    }
+                    Ok(item)
+                })
+            }
+        }
     }
 
     fn add_recent_document(&self, _path: &Path) {}

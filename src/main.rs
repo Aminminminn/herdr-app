@@ -1,4 +1,3 @@
-// Build: 7E4D1F7C
 // Windows: a window app, but tests inherit Cargo's console for their child processes.
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
@@ -18,6 +17,7 @@ mod mirror;
 mod mirror_sync;
 mod place;
 mod persist;
+mod power;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod macos;
@@ -178,11 +178,17 @@ fn main() {
     let person = settings::load_person();
     let choices = settings::load_connection_choices().unwrap_or_default();
     wsl::init(choices.wsl);
-    let core: Result<std::sync::Arc<hc::Core>, setup::Need> = match core_bin::find(choices.core.as_deref()) {
+    let found = core_bin::find(choices.core.as_deref());
+    if let Ok(Some(bin)) = &found {
+        core_bin::use_core(bin.clone());
+    }
+    // Under WSL, Windows' theme is read while the app connects to its core. Its
+    // thread reads PATH, so it starts after `use_core` sets it.
+    wsl::watch_windows_theme(person.as_ref().map_or(true, |p| p.appearance == settings::Appearance::System));
+    let core: Result<std::sync::Arc<hc::Core>, setup::Need> = match found {
         Err(error) => Err(setup::Need::Connect(error)),
         Ok(None) => Err(setup::Need::Install),
-        Ok(Some(bin)) => {
-            core_bin::use_core(bin);
+        Ok(Some(_)) => {
             match hc::Core::connect() {
                 // One that can't serve this app gets the screen that fixes it.
                 Ok(core) => hc::check(&core.hello).map(|()| core).map_err(setup::Need::Fix),
@@ -199,7 +205,6 @@ fn main() {
         update::after_update(core.clone());
     }
     update::start();
-    wsl::watch_windows_theme();
     wsl::prestart_raiser();
     telemetry::start(settings::telemetry_setting(&person));
     bench::start();
@@ -264,6 +269,8 @@ fn main() {
 
 /// The main window, on a connected core.
 pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiver<mods::Request>, cx: &mut App) {
+            // Under WSL, the window opens with Windows' theme, not WSLg's light default.
+            wsl::wait_for_windows_theme(std::time::Duration::from_millis(500));
             let (window_bounds, display_id) = place::initial(cx);
             let options = WindowOptions {
                 window_bounds: Some(window_bounds),
@@ -285,7 +292,8 @@ pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiv
                 app_id: Some(std::env::var("HERDR_APP_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "herdr-app".into())),
                 // Agents are often watched from another window. GPUI's default (33.3 ms)
                 // keeps an unfocused window under 30 frames a second. Without the cap, the
-                // compositor's frame callbacks set the pace (60 a second under WSLg).
+                // compositor's frame callbacks set the pace (60 a second under WSLg). On
+                // battery, the terminals' output clock keeps it near 30 (`power.rs`).
                 inactive_frame_interval: None,
                 ..Default::default()
             };

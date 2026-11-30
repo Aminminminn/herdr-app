@@ -560,7 +560,9 @@ fn relaunch_expected(expected: Option<&str>) -> bool {
     let script = format!("while kill -0 \"$0\" 2>/dev/null; do sleep 0.1; done; {open}");
     let spawned = {
         use std::os::unix::process::CommandExt;
-        let mut command = Command::new("sh");
+        // Without the variables this process set for itself (WSL GPU defaults): the new
+        // process sets them again and keeps them out of the core and the terminals.
+        let mut command = crate::spawn::command("sh");
         if let Some(expected) = expected {
             command.env("HERDR_APP_UPDATE_EXPECTED", expected);
         }

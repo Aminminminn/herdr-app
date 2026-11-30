@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# Build: 7E4D1F7C
 """How much CPU the app uses, and how often it draws, in fixed scenarios.
 
     scripts/bench.py [--bin target/release/herdr-app] [--seconds 20] [--sample]
@@ -485,7 +484,12 @@ def main():
         rows.append(measure("ten-agents", app.pid, a.seconds, a.sample))
     finally:
         if a.app_starts_core and app is not None:
-            print_core_env()  # now that terminals run, their holder too
+            # Now that terminals run, their holder too. A failure here must not skip
+            # the cleanup below: `hc` can be missing, as this mode does not run it.
+            try:
+                print_core_env()
+            except Exception as e:
+                print(f"core env: cannot read: {e!r}", flush=True)
         with open(f"{ROOT}/results.json", "w") as f:
             json.dump(rows, f, indent=1)
         if app and app.poll() is None:

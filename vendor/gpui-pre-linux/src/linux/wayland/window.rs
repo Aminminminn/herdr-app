@@ -1,4 +1,3 @@
-// Build: 7E4D1F7C
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,
@@ -137,6 +136,9 @@ pub struct WaylandWindowState {
     redraw_requested: bool,
     presentation: PresentationState,
     pending_frame_callback: Option<wl_callback::WlCallback>,
+    /// When the compositor's frame callback that started the current frame fired. `None`
+    /// while no frame runs, and for a frame that a timer or a request started.
+    callback_frame_at: Option<Instant>,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
     in_progress_window_controls: Option<WindowControls>,
@@ -641,6 +643,7 @@ impl WaylandWindowState {
             redraw_requested: false,
             presentation: PresentationState::Unpresented,
             pending_frame_callback: None,
+            callback_frame_at: None,
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
             client_inset: None,
@@ -767,9 +770,56 @@ enum FrameLoop {
     Parked,
 }
 
-/// A present at least this slow missed its refresh, so the compositor's callback
-/// for it comes a refresh late.
-const LATE_PRESENT: std::time::Duration = std::time::Duration::from_millis(8);
+/// The refresh interval when no output of the window reports its refresh rate: 60 Hz.
+const DEFAULT_REFRESH: std::time::Duration = std::time::Duration::from_micros(16_667);
+
+/// The refresh interval of the fastest output that shows the window.
+fn refresh_interval(refresh_mhz: impl IntoIterator<Item = i32>) -> std::time::Duration {
+    refresh_mhz
+        .into_iter()
+        .filter(|&mhz| mhz > 0)
+        .max()
+        .map_or(DEFAULT_REFRESH, |mhz| {
+            std::time::Duration::from_secs_f64(1000.0 / f64::from(mhz))
+        })
+}
+
+/// Whether a frame that took `took` (from the compositor's callback, else from the
+/// start of the draw, to the end of its present) missed its refresh. The compositor
+/// then sends the callback for it a refresh late. A compositor composites some time
+/// before the refresh, so the limit is 3/4 of the interval: on WSLg, presents of
+/// 13 ms missed a 60 Hz refresh.
+fn missed_refresh(took: std::time::Duration, refresh: std::time::Duration) -> bool {
+    took * 4 >= refresh * 3
+}
+
+#[cfg(test)]
+mod late_present_tests {
+    use super::{DEFAULT_REFRESH, missed_refresh, refresh_interval};
+    use std::time::Duration;
+
+    #[test]
+    fn the_fastest_output_sets_the_refresh_interval() {
+        assert_eq!(refresh_interval([]), DEFAULT_REFRESH);
+        assert_eq!(refresh_interval([0]), DEFAULT_REFRESH);
+        assert_eq!(
+            refresh_interval([60_000, 120_000]),
+            Duration::from_secs_f64(1.0 / 120.0)
+        );
+    }
+
+    #[test]
+    fn only_a_frame_near_or_past_its_refresh_is_late() {
+        let hz60 = refresh_interval([60_000]);
+        assert!(!missed_refresh(Duration::from_millis(10), hz60));
+        assert!(missed_refresh(Duration::from_millis(13), hz60));
+        assert!(missed_refresh(Duration::from_millis(19), hz60));
+        assert!(missed_refresh(
+            Duration::from_millis(10),
+            refresh_interval([144_000])
+        ));
+    }
+}
 
 pub(crate) struct WaylandWindow(pub WaylandWindowStatePtr);
 pub enum ImeInput {
@@ -960,10 +1010,14 @@ impl WaylandWindowStatePtr {
         // latched until a draw actually reaches the renderer.
         let force_render = state.redraw_requested;
         let require_presentation = state.presentation.requires_presentation();
+        // `draw` measures a late present from here; `complete_frame` clears it.
+        state.callback_frame_at = matches!(signal_source, FrameRequestSource::NativeCallback)
+            .then(|| signal_at.unwrap_or_else(Instant::now));
         drop(state);
 
         let mut callbacks = self.callbacks.borrow_mut();
         let Some(request_frame_callback) = callbacks.request_frame.as_mut() else {
+            self.state.borrow_mut().callback_frame_at = None;
             self.frame_loop.set(FrameLoop::Parked);
             return;
         };
@@ -981,6 +1035,7 @@ impl WaylandWindowStatePtr {
 
     fn complete_frame(&self) {
         let mut state = self.state.borrow_mut();
+        state.callback_frame_at = None;
 
         let frame_loop = self.frame_loop.get();
         if frame_loop == FrameLoop::AwaitingCallback {
@@ -2118,10 +2173,13 @@ impl PlatformWindow for WaylandWindow {
         if presented {
             state.presentation = PresentationState::Presented;
             frame_stats::presented();
-            // A slow present missed its refresh, and waiting for its late callback would
-            // leave the main thread idle. Draw the next frame at once, but stay at most one
-            // frame ahead: that frame waits for this callback, as a hidden window would.
-            if !callback_was_pending && draw_started.elapsed() >= LATE_PRESENT {
+            // A present that missed its refresh gets its callback a refresh late, and waiting
+            // for it would leave the main thread idle. Draw the next frame at once, but stay
+            // at most one frame ahead: that frame waits for this callback, as a hidden window
+            // would.
+            let frame_began = state.callback_frame_at.unwrap_or(draw_started);
+            let refresh = refresh_interval(state.outputs.values().map(|output| output.refresh_mhz));
+            if !callback_was_pending && missed_refresh(frame_began.elapsed(), refresh) {
                 self.0.frame_loop.set(FrameLoop::LatePresent);
             } else {
                 self.0.frame_loop.set(FrameLoop::AwaitingCallback);

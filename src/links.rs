@@ -1,6 +1,5 @@
 //! Links in terminal text: Ghostty's URL and file path pattern, what a match
 //! points to, and handing it to the system to open.
-// Build: 7E4D1F7C
 
 use fancy_regex::Regex;
 use serde::Deserialize;
@@ -37,9 +36,19 @@ fn pattern(drives: bool) -> Regex {
     );
     let bare_path = format!(r"{dotted}(?<!\$\d*)(?<!\w)[\w][\w\-.]*\/{path_chars}+{no_trailing_colon}");
     // First, so that `C:/Users/x` is one drive path and not a bare path from `Users`.
-    let drive_path = r"(?<![\w:/\\])[A-Za-z]:[\\/][\w\-.~@!$&+=%()\\/]*(?<![.,])";
+    // It may end in `:line[:column]`, or in `(line[,column])` as MSVC and .NET write it.
+    let place = r"(?:\(\d+(?:,\d+)?\)|:\d+(?::\d+)?)?";
+    // A name may hold balanced parentheses (`report(1).pdf`, `Tools(x86)`); an
+    // unbalanced one ends the path, as in `(C:\x\log.txt)`.
+    let name_char = r"(?:[\w\-.~@!$&+=%]|\([\w\-.~@!$&+=%]*\))";
+    let drive_path = format!(r"(?<![\w:/\\])[A-Za-z]:[\\/](?:{name_char}|[\\/])*(?<![.,]){place}");
+    // A file of this distribution as Windows names it: `\\wsl.localhost\Ubuntu\home\...`.
+    let distro_path =
+        format!(r"(?<![\w\\])\\\\(?i:wsl(?:\.localhost|\$))\\[\w\-.]+(?:\\{name_char}*)*(?<![.,]){place}");
+    // Windows paths in quotes can hold spaces: `"C:\Program Files\App\app.log"`.
+    let quoted_path = r#"(?<=["'])(?:[A-Za-z]:[\\/]|\\\\(?i:wsl(?:\.localhost|\$))\\)[^"'\r\n<>|*?]*(?=["'])"#;
     let alternatives = if drives {
-        format!("{scheme_url}|{drive_path}|{rooted_path}|{bare_path}")
+        format!("{scheme_url}|{quoted_path}|{drive_path}|{distro_path}|{rooted_path}|{bare_path}")
     } else {
         format!("{scheme_url}|{rooted_path}|{bare_path}")
     };
@@ -149,7 +158,7 @@ fn local_file<'a>(link: &'a str, cwd: Option<&Path>, guest: bool, remote: bool) 
 
 fn expand_file(link: &str, cwd: Option<&Path>, guest: bool) -> Option<PathBuf> {
     if crate::wsl::is_wsl()
-        && let Some(path) = crate::wsl::drive_path(link)
+        && let Some(path) = crate::wsl::wsl_path(link)
     {
         return Some(path);
     }
@@ -170,6 +179,11 @@ fn expand_file(link: &str, cwd: Option<&Path>, guest: bool) -> Option<PathBuf> {
 // Plain paths may end in a period, diagnostic coordinates or a line range.
 fn without_suffix(path: &str, ranges: bool) -> &str {
     let bare = path.strip_suffix('.').unwrap_or(path);
+    if let Some((head, _)) = parenthesized_place(bare)
+        && !head.is_empty()
+    {
+        return head;
+    }
     if ranges {
         if let Some((head, lines)) = bare.rsplit_once("#L")
             && line_range(lines).is_some()
@@ -209,11 +223,27 @@ fn line_range(text: &str) -> Option<u32> {
     start.parse::<NonZeroU32>().ok().map(NonZeroU32::get)
 }
 
-/// The `:line[:column]`, `:start-end` or `#Lstart[-end]` that `raw` adds after
-/// the path spelling `bare`. A range gives its first line.
+/// The `(line)` or `(line,column)` at the end of `text`, as MSVC and .NET write it
+/// after a path: the text before it, and the place.
+fn parenthesized_place(text: &str) -> Option<(&str, (u32, Option<u32>))> {
+    let (head, inner) = text.strip_suffix(')')?.rsplit_once('(')?;
+    let (line, column) = inner.split_once(',').unwrap_or((inner, ""));
+    if !is_number(line) || !(column.is_empty() || is_number(column)) {
+        return None;
+    }
+    let line = line.parse::<NonZeroU32>().ok()?.get();
+    let column = column.parse::<NonZeroU32>().ok().map(NonZeroU32::get);
+    Some((head, (line, column)))
+}
+
+/// The `:line[:column]`, `(line[,column])`, `:start-end` or `#Lstart[-end]` that
+/// `raw` adds after the path spelling `bare`. A range gives its first line.
 fn place(raw: &str, bare: &str) -> Option<(u32, Option<u32>)> {
     let rest = raw.strip_prefix(bare)?;
     let rest = rest.strip_suffix('.').unwrap_or(rest);
+    if let Some(("", place)) = parenthesized_place(rest) {
+        return Some(place);
+    }
     if let Some(lines) = rest.strip_prefix("#L") {
         return line_range(lines).map(|line| (line, None));
     }
@@ -483,8 +513,9 @@ where
 
 /// Hands the target to the system's default handler.
 pub fn open(target: &Target) {
-    // Under WSL, xdg-open and the desktop portal are usually missing: Windows opens it.
-    if crate::wsl::is_wsl() {
+    // Under WSL, xdg-open and the desktop portal are usually missing: Windows opens it,
+    // when this distribution can run Windows programs.
+    if crate::wsl::windows_interop() {
         return crate::wsl::open(target);
     }
     let arg = match target {
@@ -740,6 +771,10 @@ mod tests {
         assert_eq!(place("C:/src/a.rs:12:5", "C:/src/a.rs"), Some((12, Some(5))));
         assert_eq!(place(r"C:\src\a.rs:12:5", r"C:\src\a.rs"), Some((12, Some(5))));
         assert_eq!(place("C:/src/a.rs", "C:/src/a.rs"), None);
+        assert_eq!(place(r"C:\proj\Program.cs(10,5)", r"C:\proj\Program.cs"), Some((10, Some(5))));
+        assert_eq!(place("src/a.cs(7)", "src/a.cs"), Some((7, None)));
+        assert_eq!(place("src/a.cs(7,x)", "src/a.cs"), None);
+        assert_eq!(place("src/a.cs(x)", "src/a.cs"), None);
         assert_eq!(place("src/a.rs:5-12", "src/a.rs"), Some((5, None)));
         assert_eq!(place("src/a.rs#L42", "src/a.rs"), Some((42, None)));
         assert_eq!(place("src/a.rs#L5-L12", "src/a.rs"), Some((5, None)));
@@ -899,7 +934,20 @@ mod tests {
     #[test]
     fn wsl_finds_windows_drive_paths() {
         let find = |text: &str| PATTERN_WSL.find(text).unwrap().map(|m| m.as_str().to_owned());
-        assert_eq!(find(r"error in C:\Users\user\src\main.rs:12:5").as_deref(), Some(r"C:\Users\user\src\main.rs"));
+        assert_eq!(find(r"error in C:\Users\user\src\main.rs:12:5").as_deref(), Some(r"C:\Users\user\src\main.rs:12:5"));
+        assert_eq!(find(r"C:\proj\Program.cs(10,5): error CS1002").as_deref(), Some(r"C:\proj\Program.cs(10,5)"));
+        assert_eq!(find(r"see (C:\Users\user\log.txt) for details").as_deref(), Some(r"C:\Users\user\log.txt"));
+        assert_eq!(find(r"saved C:\Users\me\Downloads\report(1).pdf.").as_deref(), Some(r"C:\Users\me\Downloads\report(1).pdf"));
+        assert_eq!(find(r"run C:\tools\foo(x86)\bar.exe now").as_deref(), Some(r"C:\tools\foo(x86)\bar.exe"));
+        assert_eq!(find(r"C:\proj\App.cs(10): warning").as_deref(), Some(r"C:\proj\App.cs(10)"));
+        assert_eq!(find(r"\\wsl.localhost\Ubuntu\home\me\a(2).txt").as_deref(), Some(r"\\wsl.localhost\Ubuntu\home\me\a(2).txt"));
+        assert_eq!(find(r#"open "C:\Program Files\App\app.log" now"#).as_deref(), Some(r"C:\Program Files\App\app.log"));
+        assert_eq!(find(r"in 'C:\Users\Jane Doe\notes.txt'").as_deref(), Some(r"C:\Users\Jane Doe\notes.txt"));
+        assert_eq!(find(r"C:\Users\Jane Doe\notes.txt").as_deref(), Some(r"C:\Users\Jane"), "without quotes, a space ends it");
+        assert_eq!(find(r"at \\wsl.localhost\Ubuntu\home\user\a.rs:3:1").as_deref(), Some(r"\\wsl.localhost\Ubuntu\home\user\a.rs:3:1"));
+        assert_eq!(find(r"at \\wsl$\Ubuntu\home\user.").as_deref(), Some(r"\\wsl$\Ubuntu\home\user"));
+        assert_eq!(find(r#""\\wsl.localhost\Ubuntu\home\user\My Docs""#).as_deref(), Some(r"\\wsl.localhost\Ubuntu\home\user\My Docs"));
+        assert_eq!(find(r"\\server\share\file.txt"), None);
         assert_eq!(find("open C:/Users/user/Downloads, then").as_deref(), Some("C:/Users/user/Downloads"));
         assert_eq!(find(r"the drive C:\ itself").as_deref(), Some(r"C:\"));
         assert_eq!(find("file:C:/Windows/win.ini").as_deref(), Some("file:C:/Windows/win.ini"));
@@ -907,6 +955,18 @@ mod tests {
         if crate::wsl::is_wsl() && Path::new("/mnt/c/Windows").is_dir() {
             assert_eq!(native_target(r"C:\Windows", None), Some(Target::File(PathBuf::from("/mnt/c/Windows"))));
         }
+    }
+
+    #[test]
+    fn msvc_places_after_a_path_are_not_part_of_it() {
+        let dir = std::env::temp_dir().join(format!("herdr-link-msvc-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.cs"), "").unwrap();
+        for link in ["src/a.cs(10,5)", "src/a.cs(10)", "src/a.cs(10,5)."] {
+            assert_eq!(native_target(link, Some(&dir)), Some(Target::File(dir.join("src/a.cs"))), "{link}");
+        }
+        assert_eq!(native_target("src/a.cs(x)", Some(&dir)), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Ghostty's own cases (`src/config/url.zig`).

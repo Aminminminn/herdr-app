@@ -1,4 +1,3 @@
-// Build: 7E4D1F7C
 use std::{
     cell::{RefCell, RefMut},
     hash::Hash,
@@ -330,6 +329,7 @@ pub struct InProgressOutput {
     size: Option<Size<DevicePixels>>,
     subpixel: Option<wl_output::Subpixel>,
     refresh_interval: Option<Duration>,
+    refresh_mhz: i32,
 }
 
 impl InProgressOutput {
@@ -342,6 +342,7 @@ impl InProgressOutput {
                 bounds: Bounds::new(position, size),
                 subpixel: self.subpixel,
                 refresh_interval: self.refresh_interval,
+                refresh_mhz: self.refresh_mhz,
             })
         } else {
             None
@@ -356,6 +357,8 @@ pub struct Output {
     pub bounds: Bounds<DevicePixels>,
     pub subpixel: Option<wl_output::Subpixel>,
     pub refresh_interval: Option<Duration>,
+    /// The refresh rate of the current mode in mHz, 0 when the compositor does not say.
+    pub refresh_mhz: i32,
 }
 
 pub(crate) struct WaylandClientState {
@@ -1510,6 +1513,27 @@ impl WaylandConnection {
         self.0.borrow_mut().clipboard.read()
     }
 
+    pub(crate) fn start_clipboard_read(&self) -> crate::linux::ClipboardRead {
+        let mut state = self.0.borrow_mut();
+        let offer = state.clipboard.offer_id();
+        match state.clipboard.start_read() {
+            crate::linux::ClipboardRead::Blocking { read, .. } => {
+                let client = Rc::downgrade(&self.0);
+                let keep = offer.map(|offer| {
+                    Box::new(move |item: &Option<gpui::ClipboardItem>| {
+                        if let Some(client) = client.upgrade()
+                            && let Ok(mut state) = client.try_borrow_mut()
+                        {
+                            state.clipboard.keep_read(&offer, item);
+                        }
+                    }) as Box<dyn FnOnce(&Option<gpui::ClipboardItem>)>
+                });
+                crate::linux::ClipboardRead::Blocking { read, keep }
+            }
+            done => done,
+        }
+    }
+
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
         self.0
             .borrow_mut()
@@ -1775,13 +1799,18 @@ impl Dispatch<wl_output::WlOutput, ()> for WaylandClientStatePtr {
                 height,
                 refresh,
             } => {
-                // Compositors before wl_output v4 may also list modes the
-                // output isn't using.
-                if let WEnum::Value(flags) = flags
-                    && flags.contains(wl_output::Mode::Current)
-                {
-                    in_progress_output.size = Some(size(DevicePixels(width), DevicePixels(height)));
+                // Before wl_output 4, a compositor can list every mode: the current one
+                // sets the size and the refresh rate. Without a mode marked current,
+                // the first mode gives the size.
+                let current =
+                    matches!(flags, WEnum::Value(flags) if flags.contains(wl_output::Mode::Current));
+                if current || in_progress_output.size.is_none() {
+                    in_progress_output.size =
+                        Some(size(DevicePixels(width), DevicePixels(height)));
+                }
+                if current {
                     in_progress_output.refresh_interval = refresh_interval_from_millihertz(refresh);
+                    in_progress_output.refresh_mhz = refresh;
                 }
             }
             wl_output::Event::Done => {

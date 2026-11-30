@@ -1,6 +1,5 @@
 //! A pane showing one core terminal: bytes in from the core, frames drawn
 //! with GPUI, keys and mouse encoded by libghostty-vt and sent back.
-// Build: 7E4D1F7C
 
 mod drag_paths;
 
@@ -14,7 +13,7 @@ use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::task::Poll;
 use crate::links;
@@ -225,6 +224,9 @@ pub struct TerminalView {
     shown_in: Cell<u64>,
     /// When the person last typed here: output right after is shown at once.
     typed_at: Cell<Option<Instant>>,
+    /// While a paste waits for the clipboard: the input that came after it, which
+    /// the program gets after the pasted text. `None` while no paste waits.
+    queued: RefCell<Option<VecDeque<Queued>>>,
     /// Scrolled this gesture, in lines, toward the next whole one.
     scrolled: Point<f32>,
     /// Search UI and query belong to this terminal view, not the window. Each
@@ -248,6 +250,21 @@ pub struct TerminalView {
 /// so panes printing out of step still share frames. A timer added its own delay to the
 /// callback's: 33 ms stayed under 30 frames a second, 16 ms near 35.
 const OUTPUT_TICK: Duration = Duration::ZERO;
+
+/// The wait on battery while the window has no focus: output draws at most about
+/// 30 times a second there, as GPUI draws a window without focus by default.
+const BATTERY_TICK: Duration = Duration::from_micros(33_333);
+
+/// Whether the window has focus; `AppWindow` sets it.
+static WINDOW_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_window_active(active: bool) {
+    WINDOW_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+fn output_tick() -> Duration {
+    if !WINDOW_ACTIVE.load(Ordering::Relaxed) && crate::power::on_battery() { BATTERY_TICK } else { OUTPUT_TICK }
+}
 
 thread_local! {
     /// Terminals with output waiting for the next tick of the output clock.
@@ -421,6 +438,7 @@ impl TerminalView {
             was_focused: false,
             shown_in: Cell::new(0),
             typed_at: Cell::new(None),
+            queued: RefCell::new(None),
             scrolled: point(0.0, 0.0),
             search_open: false,
             search_keys: false,
@@ -711,7 +729,7 @@ impl TerminalView {
         open
     }
 
-    /// Output is drawn on a shared clock (`OUTPUT_TICK`), so panes printing
+    /// Output is drawn on a shared clock (`output_tick`), so panes printing
     /// out of step share window frames; right after typing, at once.
     fn redraw_soon(&self, cx: &mut Context<Self>) {
         if self.typed_at.get().is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
@@ -727,8 +745,9 @@ impl TerminalView {
             c.len() == 1
         });
         if start {
-            cx.spawn(async |_, cx| {
-                cx.background_executor().timer(OUTPUT_TICK).await;
+            let tick = output_tick();
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(tick).await;
                 cx.update(flush_output_clock);
             })
             .detach();
@@ -781,7 +800,22 @@ impl TerminalView {
         self.shown_in.get() == FRAME.load(Ordering::Relaxed)
     }
 
+    /// While a paste waits for the clipboard, keeps `bytes` for the program after it.
+    /// Returns whether it kept them. All input to the program goes through here.
+    fn queue_input(&self, bytes: &[u8]) -> bool {
+        match self.queued.borrow_mut().as_mut() {
+            Some(queued) => {
+                queued.push_back(Queued::Bytes(bytes.to_vec()));
+                true
+            }
+            None => false,
+        }
+    }
+
     fn send(&self, bytes: &[u8]) {
+        if self.queue_input(bytes) {
+            return;
+        }
         self.typed_at.set(Some(Instant::now()));
         let mut g = self.grid.borrow_mut();
         if let Some(ch) = g.channel
@@ -919,51 +953,87 @@ impl TerminalView {
     /// Text as a paste; copied files (Finder, a clipboard manager's image) as
     /// if dropped; an image alone (a screenshot) as Ctrl+V pastes it.
     pub fn paste(&mut self, cx: &mut Context<Self>) {
+        self.read_clipboard(Paste::Command, cx);
+    }
+
+    /// Ctrl+V: a remote image, clipboard text on Windows (and at a WSL prompt), or
+    /// the key itself.
+    pub fn paste_image(&mut self, cx: &mut Context<Self>) {
+        // A local program reads the clipboard itself: without text to paste, it gets
+        // the key at once.
+        if !self.address.contains('/') && !ctrl_v_pastes_text(&self.grid.borrow().vt) {
+            return self.ctrl_v(None, cx);
+        }
+        self.read_clipboard(Paste::CtrlV, cx);
+    }
+
+    /// Reads the clipboard without blocking the window: the owner of the clipboard
+    /// can take seconds to answer (WSLg's bridge to the Windows clipboard). Input
+    /// that comes meanwhile waits, and a paste that comes meanwhile reads after it.
+    fn read_clipboard(&mut self, paste: Paste, cx: &mut Context<Self>) {
+        if let Some(queued) = self.queued.borrow_mut().as_mut() {
+            queued.push_back(Queued::Paste(paste));
+            return;
+        }
+        *self.queued.borrow_mut() = Some(VecDeque::new());
         let started = Instant::now();
-        let item = cx.read_from_clipboard();
-        // Diagnosis, at info level: a slow paste waits here, on the clipboard owner.
-        tracing::info!("paste: clipboard read in {} ms", started.elapsed().as_millis());
+        let read = cx.read_from_clipboard_async();
+        cx.spawn(async move |this, cx| {
+            let item = read.await.ok().flatten();
+            tracing::debug!("paste: clipboard read in {} ms", started.elapsed().as_millis());
+            let _ = this.update(cx, |this, cx| this.pasted(paste, item, cx));
+        })
+        .detach();
+    }
+
+    /// Applies a finished clipboard read, then the input that waited for it.
+    fn pasted(&mut self, paste: Paste, item: Option<ClipboardItem>, cx: &mut Context<Self>) {
+        let mut waiting = self.queued.borrow_mut().take().unwrap_or_default();
+        match paste {
+            Paste::Command => self.paste_item(item, cx),
+            Paste::CtrlV => self.ctrl_v(item, cx),
+        }
+        while let Some(next) = waiting.pop_front() {
+            match next {
+                Queued::Bytes(bytes) => self.send(&bytes),
+                Queued::Paste(paste) => {
+                    self.read_clipboard(paste, cx);
+                    if let Some(queued) = self.queued.borrow_mut().as_mut() {
+                        queued.extend(waiting);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn paste_item(&mut self, item: Option<ClipboardItem>, cx: &mut Context<Self>) {
         let Some(item) = item else { return };
         if let Some(paths) = copied_files(&item) {
             self.dropped(paths, cx);
         } else if let Some(text) = item.text() {
             let bytes = self.grid.borrow().vt.paste_bytes(&text);
-            tracing::info!("paste: {} bytes to the terminal", bytes.len());
             self.send(&bytes);
         } else if item.entries().iter().any(|e| matches!(e, ClipboardEntry::Image(_))) {
-            self.paste_image(cx);
-        }
-    }
-
-    /// Ctrl+V: a remote image, clipboard text on Windows, or the key itself.
-    pub fn paste_image(&mut self, cx: &mut Context<Self>) {
-        if self.send_image(cx) {
-            return;
-        }
-        let started = Instant::now();
-        let text = if ctrl_v_pastes_text() { cx.read_from_clipboard().and_then(|c| c.text()) } else { None };
-        // Diagnosis, at info level: a slow Ctrl+V waits here, on the clipboard owner.
-        tracing::info!(
-            "ctrl-v: clipboard read in {} ms, {}",
-            started.elapsed().as_millis(),
-            if text.is_some() { "text pasted" } else { "key sent" }
-        );
-        let bytes = paste_image_fallback(&mut self.grid.borrow_mut().vt, text.as_deref());
-        if let Some(bytes) = bytes {
-            self.send(&bytes);
+            self.ctrl_v(Some(item), cx);
         }
     }
 
     /// An agent on another machine reads that machine's clipboard, so this
     /// one's image goes there as a file, and its path is pasted. A local
-    /// program reads the clipboard itself: nothing to do.
-    fn send_image(&self, cx: &mut Context<Self>) -> bool {
-        if !self.address.contains('/') {
-            return false;
+    /// program reads the clipboard itself: it gets the key, or the text where
+    /// Ctrl+V pastes text.
+    fn ctrl_v(&mut self, item: Option<ClipboardItem>, cx: &mut Context<Self>) {
+        if self.address.contains('/')
+            && let Some(path) = item.as_ref().and_then(image_file)
+        {
+            return self.put_there(vec![path], true, cx);
         }
-        let Some(path) = cx.read_from_clipboard().and_then(|item| image_file(&item)) else { return false };
-        self.put_there(vec![path], true, cx);
-        true
+        let text = if ctrl_v_pastes_text(&self.grid.borrow().vt) { item.and_then(|c| c.text()) } else { None };
+        let bytes = paste_image_fallback(&mut self.grid.borrow_mut().vt, text.as_deref());
+        if let Some(bytes) = bytes {
+            self.send(&bytes);
+        }
     }
 
     /// Copies the selection to the clipboard (and the primary selection on Linux).
@@ -1206,7 +1276,9 @@ impl TerminalView {
         if g.vt.mouse_tracking() {
             let ((x, y), size) = mouse_at(&g, ev.position);
             let out = scroll_mouse_bytes(&mut g.vt, steps, ev.modifiers, x, y, size);
-            if let Some(ch) = g.channel {
+            if !self.queue_input(&out)
+                && let Some(ch) = g.channel
+            {
                 g.core.input(ch, &out);
             }
         } else if n == 0 {
@@ -1217,7 +1289,9 @@ impl TerminalView {
             for _ in 0..n {
                 out.extend(g.vt.encode_key(key, 0, 0, None, None));
             }
-            if let Some(ch) = g.channel {
+            if !self.queue_input(&out)
+                && let Some(ch) = g.channel
+            {
                 g.core.input(ch, &out);
             }
         } else {
@@ -1297,7 +1371,9 @@ impl TerminalView {
         }
         let any = !g.buttons_down.is_empty();
         let bytes = g.vt.encode_mouse(action, b, mouse_mods(mods), x, y, size, any);
-        if let Some(ch) = g.channel {
+        if !self.queue_input(&bytes)
+            && let Some(ch) = g.channel
+        {
             g.core.input(ch, &bytes);
         }
         true
@@ -1923,16 +1999,37 @@ fn fallback_icon(text: &str, font: &Font, ts: &gpui::TextSystem) -> Option<IconG
     icon_glyph(c)
 }
 
-/// Whether Ctrl+V pastes clipboard text (and sends the key only without text): on
-/// Windows, and under WSL, where people copy in Windows and expect Windows Terminal's
-/// Ctrl+V. A copied image has no text, so programs still get the key for it.
-fn ctrl_v_pastes_text() -> bool {
-    cfg!(windows) || crate::wsl::is_wsl()
+/// What a clipboard read is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Paste {
+    /// `terminal.paste`: text, copied files, or an image as Ctrl+V pastes it.
+    Command,
+    /// `terminal.paste_image` (Ctrl+V).
+    CtrlV,
+}
+
+/// Input that waits for a clipboard read.
+#[derive(Debug, PartialEq)]
+enum Queued {
+    Bytes(Vec<u8>),
+    Paste(Paste),
+}
+
+/// Whether Ctrl+V pastes clipboard text (and sends the key only without text).
+fn ctrl_v_pastes_text(vt: &vt::Vt) -> bool {
+    pastes_text(cfg!(windows), crate::wsl::is_wsl(), vt.alt_screen())
+}
+
+/// On Windows, console programs expect the terminal to paste clipboard text. Under
+/// WSL, people copy in Windows and expect the Ctrl+V of Windows Terminal at a prompt,
+/// but a full-screen program (the alternate screen: vim, emacs, nano, less) gets the
+/// key for its own Ctrl+V. A copied image has no text, so programs get the key for it.
+fn pastes_text(windows: bool, wsl: bool, alt_screen: bool) -> bool {
+    windows || (wsl && !alt_screen)
 }
 
 fn paste_image_fallback(vt: &mut vt::Vt, text: Option<&str>) -> Option<Vec<u8>> {
-    // Windows console programs expect the terminal to paste clipboard text.
-    if ctrl_v_pastes_text() && let Some(text) = text {
+    if ctrl_v_pastes_text(vt) && let Some(text) = text {
         return Some(vt.paste_bytes(text));
     }
     let keystroke = Keystroke::parse("ctrl-v").ok()?;
@@ -5784,9 +5881,24 @@ mod tests {
         for bracketed in [false, true] {
             vt.write(if bracketed { b"\x1b[?2004h" } else { b"\x1b[?2004l" });
             let bytes = super::paste_image_fallback(&mut vt, Some("paste-probe")).unwrap();
-            let expected = if super::ctrl_v_pastes_text() { vt.paste_bytes("paste-probe") } else { vec![0x16] };
+            let expected = if super::ctrl_v_pastes_text(&vt) { vt.paste_bytes("paste-probe") } else { vec![0x16] };
             assert_eq!(bytes, expected);
         }
+        // A full-screen program gets the key, except on Windows.
+        vt.write(b"\x1b[?1049h");
+        assert!(vt.alt_screen());
+        let bytes = super::paste_image_fallback(&mut vt, Some("paste-probe")).unwrap();
+        assert_eq!(bytes, if cfg!(windows) { vt.paste_bytes("paste-probe") } else { vec![0x16] });
+    }
+
+    #[test]
+    fn ctrl_v_pastes_text_on_windows_and_at_a_wsl_prompt_only() {
+        use super::pastes_text;
+        assert!(pastes_text(true, false, false));
+        assert!(pastes_text(true, false, true));
+        assert!(pastes_text(false, true, false));
+        assert!(!pastes_text(false, true, true), "vim, emacs and nano under WSL get Ctrl+V");
+        assert!(!pastes_text(false, false, false));
     }
 
     #[cfg(target_os = "macos")]
@@ -6155,6 +6267,24 @@ mod tests {
         assert_eq!(pages_to_lines(-0.5, 24), -12);
         assert_eq!(pages_to_lines(-0.5, 25), -13, "half of an odd row count rounds away from zero");
         assert_eq!(pages_to_lines(0.02, 24), 0);
+    }
+
+    #[gpui::test]
+    fn input_after_a_paste_waits_for_the_clipboard_read(cx: &mut gpui::TestAppContext) {
+        use super::{Paste, Queued};
+        use gpui::AppContext as _;
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 5), cx));
+        cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasted".into())));
+        terminal.update(cx, |terminal, cx| {
+            terminal.paste(cx);
+            terminal.send(b"typed");
+            terminal.paste(cx);
+            let queued = terminal.queued.borrow();
+            let queued: Vec<&Queued> = queued.as_ref().expect("a paste waits").iter().collect();
+            assert_eq!(queued, [&Queued::Bytes(b"typed".to_vec()), &Queued::Paste(Paste::Command)]);
+        });
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| assert!(terminal.queued.borrow().is_none(), "both pastes and the input went out"));
     }
 
     #[gpui::test]
