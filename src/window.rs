@@ -1,3 +1,4 @@
+// Build: 7E4D1F7C
 //! The window. The chrome (`layouts/<name>.json`) is a tree of the locked
 //! primitives; a `{ "tab": "active" }` block shows the selected
 //! tab's terminals as it arranges them. Every visible part that isn't a
@@ -79,6 +80,12 @@ fn file(name: &str) -> PathBuf {
 
 fn is_dark(a: gpui::WindowAppearance) -> bool {
     matches!(a, gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark)
+}
+
+/// Whether the system is dark: under WSL, Windows' own setting, which WSLg has
+/// no desktop portal to report.
+fn system_dark(window: &Window) -> bool {
+    crate::wsl::windows_dark().unwrap_or_else(|| is_dark(window.appearance()))
 }
 
 /// A layout's theme after picking `name`: it takes the half of its own
@@ -672,7 +679,7 @@ impl AppWindow {
             tab_shown: true,
             pane_history: Vec::new(),
             window_active: true,
-            system_dark: is_dark(window.appearance()),
+            system_dark: system_dark(window),
             file_events,
             polls: 0,
             update_ready: None,
@@ -4579,7 +4586,7 @@ impl AppWindow {
                 self.refresh_snapshot_mods(cx);
             }
         }
-        let dark = is_dark(window.appearance());
+        let dark = system_dark(window);
         if dark != self.system_dark {
             self.system_dark = dark;
             self.apply_look(window, cx);

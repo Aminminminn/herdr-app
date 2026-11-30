@@ -6,6 +6,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::time::Duration;
 
 /// Runs a Windows program from WSL: by name on the PATH, else at its usual place
@@ -14,6 +15,54 @@ fn windows_command(name: &str, fallback: &str) -> std::process::Command {
     let on_path = std::env::var_os("PATH")
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()));
     crate::spawn::command(if on_path { name } else { fallback })
+}
+
+/// Windows' app theme, read by `watch_windows_theme`: 0 unknown, 1 light, 2 dark.
+static WINDOWS_THEME: AtomicU8 = AtomicU8::new(0);
+
+/// Under WSL, WSLg has no desktop portal to report the theme: reads Windows' own
+/// setting (`AppsUseLightTheme`) now and every 10 s, off the UI thread.
+pub fn watch_windows_theme() {
+    if !is_wsl() {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("windows-theme".into()).spawn(|| {
+        loop {
+            if let Some(dark) = query_windows_dark() {
+                let theme = if dark { 2 } else { 1 };
+                if WINDOWS_THEME.swap(theme, Relaxed) != theme {
+                    tracing::info!("windows theme: {}", if dark { "dark" } else { "light" });
+                }
+            }
+            std::thread::sleep(Duration::from_secs(10));
+        }
+    });
+}
+
+/// Whether Windows' apps are dark, once `watch_windows_theme` has read it.
+pub fn windows_dark() -> Option<bool> {
+    match WINDOWS_THEME.load(Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+fn query_windows_dark() -> Option<bool> {
+    let output = windows_command("reg.exe", "/mnt/c/Windows/System32/reg.exe")
+        .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "/v", "AppsUseLightTheme"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    apps_use_light_theme(&String::from_utf8_lossy(&output.stdout)).map(|light| !light)
+}
+
+/// `AppsUseLightTheme` from `reg.exe query` output: `AppsUseLightTheme  REG_DWORD  0x0`.
+fn apps_use_light_theme(output: &str) -> Option<bool> {
+    let line = output.lines().find(|line| line.contains("AppsUseLightTheme"))?;
+    let value = line.split_whitespace().last()?.strip_prefix("0x")?;
+    u32::from_str_radix(value, 16).ok().map(|v| v != 0)
 }
 
 /// Where WSL mounts the Windows drives: `/mnt/`, unless `/etc/wsl.conf` sets `[automount] root`.
@@ -316,6 +365,14 @@ mod tests {
             Some(rest) => format!("C:\\{}", rest.replace('/', "\\")).into(),
             None => format!("\\\\wsl.localhost\\Ubuntu{}", text.replace('/', "\\")).into(),
         })
+    }
+
+    #[test]
+    fn windows_theme_comes_from_apps_use_light_theme() {
+        let out = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\r\n    AppsUseLightTheme    REG_DWORD    0x0\r\n\r\n";
+        assert_eq!(super::apps_use_light_theme(out), Some(false));
+        assert_eq!(super::apps_use_light_theme(&out.replace("0x0", "0x1")), Some(true));
+        assert_eq!(super::apps_use_light_theme("ERROR: The system was unable to find the specified registry key or value."), None);
     }
 
     #[test]
