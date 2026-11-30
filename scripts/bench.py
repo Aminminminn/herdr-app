@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Build: 7E4D1F7C
 """How much CPU the app uses, and how often it draws, in fixed scenarios.
 
     scripts/bench.py [--bin target/release/herdr-app] [--seconds 20] [--sample]
@@ -27,6 +28,8 @@ import tempfile
 
 ROOT = None
 SESSION = None
+HOME = None
+EXTRA_ENV = {}
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Like an agent: a spinner line redrawn in place, text streaming below it.
@@ -82,11 +85,27 @@ while True:
     time.sleep(0.1)
 """
 
+# Faster than a 30 fps display: a build log line and a status line about 120
+# times a second, so the app's own pace sets the draw rate.
+FAST = r"""
+import sys, time, itertools
+w = sys.stdout.write
+w("\033]7501;state=working:app=pi\033\\")
+spin = itertools.cycle("|/-\\")
+n = 0
+while True:
+    n += 1
+    w(f"\r\033[2K{n:7} compiling crate {n % 700} of 700\r\n\033[2K{next(spin)} building")
+    sys.stdout.flush()
+    time.sleep(1 / 120)
+"""
+
 
 def env():
     e = dict(os.environ)
+    e.update(EXTRA_ENV)
     e.update(
-        HERDR_APP_HOME=f"{ROOT}/home",
+        HERDR_APP_HOME=HOME,
         HC_SESSION=SESSION,  # Short name avoids macOS socket-path limits.
         XDG_STATE_HOME=f"{ROOT}/state",
         PYTHONIOENCODING="utf-8",
@@ -194,6 +213,14 @@ def cpu_seconds(pid):
     """Total CPU time of a process so far ([[dd-]hh:]mm:ss[.ff])."""
     if sys.platform == "win32":
         return windows_process(pid)[0]
+    if sys.platform.startswith("linux"):
+        # /proc counts clock ticks (10 ms); `ps` rounds to whole seconds, 5% of a 20 s run.
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                fields = f.read().rpartition(")")[2].split()
+            return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        except (OSError, ValueError, IndexError):
+            return None
     out = subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
     if not out:
         return None
@@ -238,6 +265,20 @@ def core_pids():
     s = json.loads(out or "{}")
     holders = [h["pid"] for h in s.get("holders", [])]
     return s.get("pid"), holders
+
+
+def print_core_env():
+    """The `CLAUDE*` variables that reached the core and its holders (Linux): none when the
+    app keeps the session markers of whatever started it out of the core."""
+    core, holders = core_pids()
+    for name, pid in [("core", core)] + [("holder", h) for h in holders]:
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                names = sorted({v.split(b"=", 1)[0].decode() for v in f.read().split(b"\0") if v.startswith(b"CLAUDE")})
+        except (OSError, TypeError):
+            print(f"core env: {name} {pid}: unreadable", flush=True)
+            continue
+        print(f"core env: {name} {pid}: {len(names)} CLAUDE variables {names}", flush=True)
 
 
 def end_terminals():
@@ -325,26 +366,40 @@ def main():
     ap.add_argument("--seconds", type=int, default=20)
     ap.add_argument("--sample", action="store_true")
     ap.add_argument("--zoom", type=float, default=1.0)
-    ap.add_argument("--set", choices=["all", "spinners", "titles"], default="all",
+    ap.add_argument("--set", choices=["all", "spinners", "titles", "fast"], default="all",
                     help="spinners: many spaces of idle agents, one agent working on screen; "
-                    "titles: eight agents whose titles spin after a prefix")
+                    "titles: eight agents whose titles spin after a prefix; "
+                    "fast: one terminal whose screen changes about 120 times a second")
     ap.add_argument("--only", help="measure only this scenario, e.g. spinners+stream")
+    ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
+                    help="set an environment variable for the app, e.g. GALLIUM_DRIVER=d3d12")
+    ap.add_argument("--app-starts-core", action="store_true",
+                    help="let the app start the core (no `hc server start`), and print which session variables reached it")
+    ap.add_argument("--home", help="reuse this app home across runs (a warm start); default: a new one in the bench folder")
+    ap.add_argument("--dir", default=None if sys.platform == "win32" else "/var/tmp",
+                    help="where the bench folder goes (default /var/tmp, except on Windows)")
     a = ap.parse_args()
     if a.seconds <= 0:
         ap.error("--seconds must be positive")
-    global ONLY, ROOT, SESSION
+    for item in a.env:
+        key, sep, value = item.partition("=")
+        if not sep or not key.isidentifier():
+            ap.error(f"--env needs KEY=VALUE: {item!r}")
+        EXTRA_ENV[key] = value
+    global ONLY, ROOT, SESSION, HOME
     ONLY = a.only
     bin = os.path.abspath(a.bin)
 
-    ROOT = tempfile.mkdtemp(prefix="herdr-app-bench-", dir=None if sys.platform == "win32" else "/var/tmp")
+    ROOT = tempfile.mkdtemp(prefix="herdr-app-bench-", dir=a.dir)
     SESSION = "hb" + os.path.basename(ROOT)[-6:]
     print(f"bench: {ROOT}", flush=True)
     with open(f"{ROOT}/run.json", "w") as f:
         json.dump(dict(vars(a), bin=bin, python=sys.executable, platform=sys.platform, session=SESSION), f, indent=1)
-    os.makedirs(f"{ROOT}/home")
-    with open(f"{ROOT}/home/shared.json", "w") as f:
+    HOME = os.path.abspath(a.home) if a.home else f"{ROOT}/home"
+    os.makedirs(HOME, exist_ok=True)
+    with open(f"{HOME}/shared.json", "w") as f:
         json.dump({"frame.welcomed": True, "layout": "main"}, f)
-    with open(f"{ROOT}/home/settings.json", "w") as f:
+    with open(f"{HOME}/settings.json", "w") as f:
         json.dump({"zoom": a.zoom}, f)
     with open(f"{ROOT}/agent.py", "w") as f:
         f.write(AGENT)
@@ -352,17 +407,21 @@ def main():
         f.write(REPORTS)
     with open(f"{ROOT}/tui.py", "w") as f:
         f.write(TUI)
+    with open(f"{ROOT}/fast.py", "w") as f:
+        f.write(FAST)
     agent = [sys.executable, "-u", f"{ROOT}/agent.py"]
     tui = [sys.executable, "-u", f"{ROOT}/tui.py"]
+    fast = [sys.executable, "-u", f"{ROOT}/fast.py"]
     reports = lambda state: [sys.executable, "-u", f"{ROOT}/reports.py", state]
 
     log = open(f"{ROOT}/app.log", "w")
     app = awake = None
     rows = []
     try:
-        core = subprocess.run(["hc", "server", "start"], env=env(), capture_output=True, text=True)
-        if core.returncode:
-            sys.exit(f"bench: core startup failed: {core.stdout}{core.stderr}")
+        if not a.app_starts_core:
+            core = subprocess.run(["hc", "server", "start"], env=env(), capture_output=True, text=True)
+            if core.returncode:
+                sys.exit(f"bench: core startup failed: {core.stdout}{core.stderr}")
         app = subprocess.Popen([bin], env=env(), stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         print(f"app pid: {app.pid}", flush=True)
         if shutil.which("caffeinate"):  # the display must stay on, or nothing is drawn
@@ -393,6 +452,10 @@ def main():
             do(bin, "tab.new", {"name": "title", "argv": reports("title")})
             rows.append(measure("spinners+title", app.pid, a.seconds, a.sample))
             return
+        if a.set == "fast":
+            do(bin, "space.new", {"name": "bench", "folder": ROOT, "argv": fast})
+            rows.append(measure("fast-output", app.pid, a.seconds, a.sample))
+            return
         if a.set == "titles":
             do(bin, "space.new", {"name": "bench", "folder": ROOT, "argv": reports("prefixed")})
             for i in range(7):
@@ -421,6 +484,8 @@ def main():
             do(bin, "tab.new", {"name": f"ten{i}", "argv": agent})
         rows.append(measure("ten-agents", app.pid, a.seconds, a.sample))
     finally:
+        if a.app_starts_core and app is not None:
+            print_core_env()  # now that terminals run, their holder too
         with open(f"{ROOT}/results.json", "w") as f:
             json.dump(rows, f, indent=1)
         if app and app.poll() is None:
