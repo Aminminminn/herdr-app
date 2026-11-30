@@ -1,5 +1,6 @@
 //! Links in terminal text: Ghostty's URL and file path pattern, what a match
 //! points to, and handing it to the system to open.
+// Build: 7E4D1F7C
 
 use fancy_regex::Regex;
 use serde::Deserialize;
@@ -11,7 +12,13 @@ use std::sync::LazyLock;
 
 /// Ghostty's default link pattern (`src/config/url.zig`), plus the editor
 /// remote schemes (`cursor://vscode-remote/...`, `vscode://vscode-remote/...`).
-static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+static PATTERN: LazyLock<Regex> = LazyLock::new(|| pattern(false));
+
+/// Under WSL, also Windows drive paths (`C:\Users\...`, `C:/Users/...`), which
+/// Windows programs print: they resolve under the drive's WSL mount.
+static PATTERN_WSL: LazyLock<Regex> = LazyLock::new(|| pattern(true));
+
+fn pattern(drives: bool) -> Regex {
     let schemes = r"https?://|mailto:|ftp://|file:|ssh:|git://|ssh://|tel:|magnet:|ipfs://|ipns://|gemini://|gopher://|news:|cursor://|vscode://";
     let ipv6 = r"(?:\[[:0-9a-fA-F]+(?:[:0-9a-fA-F]*)+\](?::[0-9]+)?)";
     let scheme_chars = r"[\w\-.~:/?#@!$&*+,;=%]";
@@ -29,12 +36,20 @@ static PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         "{rooted}(?:{dotted}{path_chars}+{dotted_spaces}{no_trailing_colon}|{undotted}{path_chars}+{any_spaces}{no_trailing_colon})"
     );
     let bare_path = format!(r"{dotted}(?<!\$\d*)(?<!\w)[\w][\w\-.]*\/{path_chars}+{no_trailing_colon}");
-    Regex::new(&format!("{scheme_url}|{rooted_path}|{bare_path}")).expect("link pattern")
-});
+    // First, so that `C:/Users/x` is one drive path and not a bare path from `Users`.
+    let drive_path = r"(?<![\w:/\\])[A-Za-z]:[\\/][\w\-.~@!$&+=%()\\/]*(?<![.,])";
+    let alternatives = if drives {
+        format!("{scheme_url}|{drive_path}|{rooted_path}|{bare_path}")
+    } else {
+        format!("{scheme_url}|{rooted_path}|{bare_path}")
+    };
+    Regex::new(&alternatives).expect("link pattern")
+}
 
 /// The link in `text` that covers byte `at`.
 pub fn find(text: &str, at: usize) -> Option<Range<usize>> {
-    for m in PATTERN.find_iter(text) {
+    let pattern = if crate::wsl::is_wsl() { &*PATTERN_WSL } else { &*PATTERN };
+    for m in pattern.find_iter(text) {
         let m = m.ok()?;
         if m.start() > at {
             return None;
@@ -133,6 +148,11 @@ fn local_file<'a>(link: &'a str, cwd: Option<&Path>, guest: bool, remote: bool) 
 }
 
 fn expand_file(link: &str, cwd: Option<&Path>, guest: bool) -> Option<PathBuf> {
+    if crate::wsl::is_wsl()
+        && let Some(path) = crate::wsl::drive_path(link)
+    {
+        return Some(path);
+    }
     let home = if guest { crate::wsl::home() } else { std::env::home_dir() };
     let expanded = if let Some(rest) = link.strip_prefix("~/") {
         join_file_path(&home?, rest, guest)
@@ -463,6 +483,10 @@ where
 
 /// Hands the target to the system's default handler.
 pub fn open(target: &Target) {
+    // Under WSL, xdg-open and the desktop portal are usually missing: Windows opens it.
+    if crate::wsl::is_wsl() {
+        return crate::wsl::open(target);
+    }
     let arg = match target {
         Target::Url(u) => std::ffi::OsStr::new(u),
         Target::File(p) => p.as_os_str(),
@@ -870,6 +894,19 @@ mod tests {
 
     fn first(text: &str) -> Option<&str> {
         PATTERN.find(text).unwrap().map(|m| m.as_str())
+    }
+
+    #[test]
+    fn wsl_finds_windows_drive_paths() {
+        let find = |text: &str| PATTERN_WSL.find(text).unwrap().map(|m| m.as_str().to_owned());
+        assert_eq!(find(r"error in C:\Users\user\src\main.rs:12:5").as_deref(), Some(r"C:\Users\user\src\main.rs"));
+        assert_eq!(find("open C:/Users/user/Downloads, then").as_deref(), Some("C:/Users/user/Downloads"));
+        assert_eq!(find(r"the drive C:\ itself").as_deref(), Some(r"C:\"));
+        assert_eq!(find("file:C:/Windows/win.ini").as_deref(), Some("file:C:/Windows/win.ini"));
+        assert_eq!(find("a ratio of 3:4"), None);
+        if crate::wsl::is_wsl() && Path::new("/mnt/c/Windows").is_dir() {
+            assert_eq!(native_target(r"C:\Windows", None), Some(Target::File(PathBuf::from("/mnt/c/Windows"))));
+        }
     }
 
     /// Ghostty's own cases (`src/config/url.zig`).

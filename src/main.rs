@@ -199,6 +199,7 @@ fn main() {
         update::after_update(core.clone());
     }
     update::start();
+    wsl::prestart_raiser();
     telemetry::start(settings::telemetry_setting(&person));
     bench::start();
     if let Err(e) = mods::write_workspace() {
