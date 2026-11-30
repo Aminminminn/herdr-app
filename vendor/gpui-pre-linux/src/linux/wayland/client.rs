@@ -1,3 +1,4 @@
+// Build: 7E4D1F7C
 use std::{
     cell::{RefCell, RefMut},
     hash::Hash,
@@ -637,12 +638,22 @@ impl WaylandClientStatePtr {
     /// retry would spin against the frame-rate throttle that deferred the draw in the
     /// first place.
     pub fn schedule_frame_retry(&self, surface_id: &ObjectId) {
+        self.schedule_frame_after(surface_id, FRAME_RETRY_INTERVAL);
+    }
+
+    /// Queue a frame tick for `surface_id` at once: after a present too slow for
+    /// its refresh, so the next frame does not wait an idle refresh for its callback.
+    pub fn schedule_frame_now(&self, surface_id: &ObjectId) {
+        self.schedule_frame_after(surface_id, Duration::ZERO);
+    }
+
+    fn schedule_frame_after(&self, surface_id: &ObjectId, delay: Duration) {
         let client = self.get_client();
         let state = client.borrow();
         let surface_id = surface_id.clone();
         let this = self.clone();
         if let Err(err) = state.loop_handle.insert_source(
-            Timer::from_duration(FRAME_RETRY_INTERVAL),
+            Timer::from_duration(delay),
             move |deadline, _, _| {
                 let Some(client) = this.0.upgrade() else {
                     return TimeoutAction::Drop;

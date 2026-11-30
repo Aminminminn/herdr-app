@@ -1,3 +1,4 @@
+// Build: 7E4D1F7C
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,
@@ -759,10 +760,16 @@ enum FrameLoop {
     RescheduleRequested,
     PresentationFailed,
     AwaitingCallback,
+    /// Presented too slowly for the refresh: draw the next frame at once.
+    LatePresent,
     Scheduled,
     RetryScheduled,
     Parked,
 }
+
+/// A present at least this slow missed its refresh, so the compositor's callback
+/// for it comes a refresh late.
+const LATE_PRESENT: std::time::Duration = std::time::Duration::from_millis(8);
 
 pub(crate) struct WaylandWindow(pub WaylandWindowStatePtr);
 pub enum ImeInput {
@@ -980,6 +987,15 @@ impl WaylandWindowStatePtr {
             return;
         }
 
+        if frame_loop == FrameLoop::LatePresent {
+            self.frame_loop.set(FrameLoop::RetryScheduled);
+            let surface_id = state.surface.id();
+            let client = state.client.clone();
+            drop(state);
+            client.schedule_frame_now(&surface_id);
+            return;
+        }
+
         if state.presentation.requires_presentation() {
             // Before the first present, or when throttling skipped draw, a
             // callback may never arrive. Otherwise let the compositor pace
@@ -1020,6 +1036,7 @@ impl WaylandWindowStatePtr {
         // Another wl_surface commit may have carried this callback while a retry
         // timer owned the render-loop wakeup.
         self.state.borrow_mut().pending_frame_callback = None;
+        frame_stats::callback();
         if self.frame_loop.get() == FrameLoop::AwaitingCallback {
             self.frame(signal_at, FrameRequestSource::NativeCallback);
         }
@@ -2090,13 +2107,25 @@ impl PlatformWindow for WaylandWindow {
 
         // Surface state changed during this GPUI tick is included in this presentation.
         state.redraw_requested = false;
-        if state.pending_frame_callback.is_none() {
+        let callback_was_pending = state.pending_frame_callback.is_some();
+        if !callback_was_pending {
             let callback = state.surface.frame(&state.globals.qh, state.surface.id());
             state.pending_frame_callback = Some(callback);
         }
-        if renderer.draw(scene) {
+        let draw_started = Instant::now();
+        let presented = renderer.draw(scene);
+        frame_stats::drawn(draw_started);
+        if presented {
             state.presentation = PresentationState::Presented;
-            self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+            frame_stats::presented();
+            // A slow present missed its refresh, and waiting for its late callback would
+            // leave the main thread idle. Draw the next frame at once, but stay at most one
+            // frame ahead: that frame waits for this callback, as a hidden window would.
+            if !callback_was_pending && draw_started.elapsed() >= LATE_PRESENT {
+                self.0.frame_loop.set(FrameLoop::LatePresent);
+            } else {
+                self.0.frame_loop.set(FrameLoop::AwaitingCallback);
+            }
         } else {
             state.presentation = state.presentation.failed();
             self.0.frame_loop.set(FrameLoop::PresentationFailed);
@@ -2636,4 +2665,102 @@ fn inset_by_tiling(mut bounds: Bounds<Pixels>, inset: Pixels, tiling: Tiling) ->
     }
 
     bounds
+}
+
+/// Frame timing for diagnosis, logged once a second when `GPUI_FRAME_STATS` is set:
+/// compositor callbacks, draws, the time from a callback to the draw that follows it,
+/// and the time of `renderer.draw` (encode, submit and present).
+mod frame_stats {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    #[derive(Default, Clone, Copy)]
+    struct Totals {
+        callbacks: u32,
+        draws: u32,
+        callback_to_draw: Duration,
+        draw: Duration,
+        draw_max: Duration,
+    }
+
+    thread_local! {
+        static ENABLED: bool = std::env::var_os("GPUI_FRAME_STATS").is_some();
+        static TOTALS: Cell<Totals> = Cell::new(Totals::default());
+        static LAST_CALLBACK: Cell<Option<Instant>> = const { Cell::new(None) };
+        static SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    fn update(f: impl FnOnce(&mut Totals)) {
+        if !ENABLED.with(|e| *e) {
+            return;
+        }
+        TOTALS.with(|t| {
+            let mut totals = t.get();
+            f(&mut totals);
+            t.set(totals);
+        });
+        let now = Instant::now();
+        let since = SINCE.with(|s| *s.get().get_or_insert(now));
+        SINCE.with(|s| s.set(Some(since)));
+        if now.duration_since(since) >= Duration::from_secs(1) {
+            let t = TOTALS.with(|t| t.replace(Totals::default()));
+            SINCE.with(|s| s.set(Some(now)));
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            let per_draw = |d: Duration| if t.draws > 0 { ms(d) / f64::from(t.draws) } else { 0.0 };
+            log::info!(
+                "frame stats: callbacks {}/s, draws {}/s, callback to draw {:.1} ms, draw {:.1} ms (max {:.1})",
+                t.callbacks,
+                t.draws,
+                per_draw(t.callback_to_draw),
+                per_draw(t.draw),
+                ms(t.draw_max),
+            );
+        }
+    }
+
+    pub fn callback() {
+        LAST_CALLBACK.with(|c| c.set(Some(Instant::now())));
+        update(|t| t.callbacks += 1);
+    }
+
+    /// Logs, once, how long after the process started the first frame was presented.
+    pub fn presented() {
+        thread_local! {
+            static LOGGED: Cell<bool> = const { Cell::new(false) };
+        }
+        if LOGGED.with(|l| l.replace(true)) {
+            return;
+        }
+        match process_age() {
+            Some(age) => log::info!("first frame presented {} ms after the process started", age.as_millis()),
+            None => log::info!("first frame presented (process start time unknown)"),
+        }
+    }
+
+    /// How long ago this process started, from `/proc` (in clock ticks, 10 ms on Linux).
+    fn process_age() -> Option<Duration> {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        // Field 22 (starttime) is the 20th field after the ")" that ends the command name.
+        let after_name = stat.get(stat.rfind(')')? + 2..)?;
+        let start_ticks: f64 = after_name.split(' ').nth(19)?.parse().ok()?;
+        let uptime: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split(' ').next()?.parse().ok()?;
+        let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if ticks_per_second <= 0 {
+            return None;
+        }
+        Some(Duration::from_secs_f64((uptime - start_ticks / ticks_per_second as f64).max(0.0)))
+    }
+
+    pub fn drawn(started: Instant) {
+        let took = started.elapsed();
+        let waited = LAST_CALLBACK.with(|c| c.take()).map(|c| started.duration_since(c));
+        update(|t| {
+            t.draws += 1;
+            t.draw += took;
+            t.draw_max = t.draw_max.max(took);
+            if let Some(waited) = waited {
+                t.callback_to_draw += waited;
+            }
+        });
+    }
 }

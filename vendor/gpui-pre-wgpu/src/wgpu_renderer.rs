@@ -1186,6 +1186,7 @@ impl WgpuRenderer {
             self.failed_frame_count = 0;
         }
 
+        let acquire_started = std::time::Instant::now();
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -1213,17 +1214,96 @@ impl WgpuRenderer {
             width: DevicePixels(frame.texture.width() as i32),
             height: DevicePixels(frame.texture.height() as i32),
         };
+        let render_started = std::time::Instant::now();
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        if let Err(error) = core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT) {
-            log::error!("{error:#}");
-            return false;
+        let submission = match core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT) {
+            Ok(submission) => submission,
+            Err(error) => {
+                log::error!("{error:#}");
+                return false;
+            }
+        };
+        // Diagnosis only (GPUI_FRAME_STATS=gpu): wait for the GPU here, so that the
+        // render time includes the GPU work and the present time does not.
+        if draw_stats::wait_for_gpu() {
+            let _ = core.resources.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(5)),
+            });
         }
 
         self.scene_valid = true;
+        let present_started = std::time::Instant::now();
         core.resources.queue.present(frame);
+        draw_stats::record(
+            render_started - acquire_started,
+            present_started - render_started,
+            present_started.elapsed(),
+            size,
+        );
         true
+    }
+}
+
+/// The parts of `draw` for diagnosis, logged once a second when `GPUI_FRAME_STATS`
+/// is set: acquiring the surface texture, encoding and submitting, and presenting.
+mod draw_stats {
+    use gpui::{DevicePixels, Size};
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        static ENABLED: bool = std::env::var_os("GPUI_FRAME_STATS").is_some();
+        static WAIT_FOR_GPU: bool = std::env::var_os("GPUI_FRAME_STATS").is_some_and(|v| v == "gpu");
+        static TOTALS: Cell<(u32, Duration, Duration, Duration, Duration)> =
+            const { Cell::new((0, Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO)) };
+        static SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    pub fn wait_for_gpu() -> bool {
+        WAIT_FOR_GPU.with(|w| *w)
+    }
+
+    pub fn record(acquire: Duration, render: Duration, present: Duration, size: Size<DevicePixels>) {
+        thread_local! {
+            static FIRST_LOGGED: Cell<bool> = const { Cell::new(false) };
+        }
+        if !FIRST_LOGGED.with(|f| f.replace(true)) {
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            log::info!(
+                "first draw: {}x{} px, acquire {:.1} ms, render {:.1} ms, present {:.1} ms",
+                size.width.0,
+                size.height.0,
+                ms(acquire),
+                ms(render),
+                ms(present),
+            );
+        }
+        if !ENABLED.with(|e| *e) {
+            return;
+        }
+        let (n, a, r, p, p_max) = TOTALS.with(|t| t.get());
+        TOTALS.with(|t| t.set((n + 1, a + acquire, r + render, p + present, p_max.max(present))));
+        let now = Instant::now();
+        let since = SINCE.with(|s| *s.get().get_or_insert(now));
+        SINCE.with(|s| s.set(Some(since)));
+        if now.duration_since(since) >= Duration::from_secs(1) {
+            let (n, a, r, p, p_max) = TOTALS.with(|t| t.replace((0, Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO)));
+            SINCE.with(|s| s.set(Some(now)));
+            let avg = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(n.max(1));
+            log::info!(
+                "draw stats: {}x{} px, {} frames, acquire {:.1} ms, render {:.1} ms, present {:.1} ms (max {:.1})",
+                size.width.0,
+                size.height.0,
+                n,
+                avg(a),
+                avg(r),
+                avg(p),
+                p_max.as_secs_f64() * 1000.0,
+            );
+        }
     }
 }
 
