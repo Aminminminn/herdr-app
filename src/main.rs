@@ -165,6 +165,7 @@ fn main() {
                 .unwrap_or_else(|_| "warn,herdr_app=info,herdr_shell=info,gpui_shell=info".into()),
         )
         .init();
+    startup_mark("logging ready");
 
     update::leave_install_folder();
     if update::apply_on_startup() {
@@ -199,6 +200,7 @@ fn main() {
             }
         }
     };
+    startup_mark(if core.is_ok() { "core connected" } else { "no core" });
     #[cfg(target_os = "macos")]
     core_bin::install_cli_link();
     if let Ok(core) = &core {
@@ -216,6 +218,7 @@ fn main() {
         // Mods run programs already; the user's own links (dotfiles, Nix) may point out.
         .with_assets(herdr_shell::AppAssets::new(mods::app_dir()).following_links())
         .run(move |cx| {
+            startup_mark("app running");
             let fonts = settings::BUNDLED_FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect();
             if let Err(e) = cx.text_system().add_fonts(fonts) {
                 tracing::warn!("bundled fonts not loaded: {e:#}");
@@ -269,8 +272,7 @@ fn main() {
 
 /// The main window, on a connected core.
 pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiver<mods::Request>, cx: &mut App) {
-            // Under WSL, the window opens with Windows' theme, not WSLg's light default.
-            wsl::wait_for_windows_theme(std::time::Duration::from_millis(500));
+            startup_mark("opening the window");
             let (window_bounds, display_id) = place::initial(cx);
             let options = WindowOptions {
                 window_bounds: Some(window_bounds),
@@ -297,7 +299,21 @@ pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiv
                 inactive_frame_interval: None,
                 ..Default::default()
             };
-            cx.open_window(options, |window, cx| cx.new(|cx| window::AppWindow::new(core, requests, window, cx)))
-                .expect("cannot open the Herdr window");
+            cx.open_window(options, |window, cx| {
+                // Under WSL, the window opens with Windows' theme, not WSLg's light
+                // default. Waited for once the window and its renderer exist: their
+                // start (EGL, D3D12, the shaders) runs while Windows answers.
+                let waited = wsl::wait_for_windows_theme(std::time::Duration::from_millis(500));
+                startup_mark(&format!("window and renderer ready, then {} ms waiting for the Windows theme", waited.as_millis()));
+                let view = cx.new(|cx| window::AppWindow::new(core, requests, window, cx));
+                startup_mark("main view built");
+                view
+            })
+            .expect("cannot open the Herdr window");
             cx.activate(true);
+}
+
+/// A start-up milestone, logged once at info level: what the first frame waits for.
+fn startup_mark(what: &str) {
+    tracing::info!("startup: {what}");
 }

@@ -134,14 +134,16 @@ pub fn follow_windows_theme(follow: bool) {
 /// opens with it and does not change from WSLg's light default a moment later.
 /// The read takes about 60 ms and runs while the app connects to its core
 /// (`main` starts it before the connection).
-pub fn wait_for_windows_theme(limit: Duration) {
+pub fn wait_for_windows_theme(limit: Duration) -> Duration {
+    let started = Instant::now();
     if !windows_interop() || !FOLLOW_THEME.load(Relaxed) {
-        return;
+        return Duration::ZERO;
     }
-    let deadline = Instant::now() + limit;
+    let deadline = started + limit;
     while !WINDOWS_THEME_READ.load(Acquire) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
+    started.elapsed()
 }
 
 /// Whether Windows' apps are dark, once `watch_windows_theme` has read it.
