@@ -1898,3 +1898,44 @@ fn status_bar_counts_agents_in_the_singular_and_the_plural(cx: &mut TestAppConte
     assert!(tree.contains("2 agents"), "two agents are plural: {tree}");
     assert!(tree.contains("2 need you") && !tree.contains("2 needs you"), "two blocked agents need you: {tree}");
 }
+
+/// Spinners in a ShellRoot (`spin_layer`) take a step 100 ms after their last
+/// paint. Any frame paints them, so with output on screen they turn on those
+/// frames and add none of their own (each one a full present, about 30 ms
+/// under WSLg).
+#[gpui::test]
+fn spinner_steps_ride_on_frames_that_already_paint_them(cx: &mut TestAppContext) {
+    use gpui::*;
+    use std::ops::Deref;
+    use std::time::Duration;
+
+    struct Spinning;
+    impl Render for Spinning {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            canvas(|_, _, _| {}, |_, _, window, cx| gpui_shell::wake_spins_after(Duration::from_millis(100), window, cx)).size_full()
+        }
+    }
+
+    let window = cx.add_window(|_, _| Spinning);
+    let view = window.root(cx).expect("view");
+    let notified = Rc::new(Cell::new(0));
+    let _observed = cx.update(|cx| {
+        let notified = notified.clone();
+        cx.observe(&view, move |_, _| notified.set(notified.get() + 1))
+    });
+    let mut cx = VisualTestContext::from_window(*window.deref(), cx);
+    let draw = |cx: &mut VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
+    let wait = |cx: &mut VisualTestContext, ms: u64| {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+    };
+
+    draw(&mut cx);
+    wait(&mut cx, 60);
+    // A frame for another reason (output) paints the spinners: their step moves.
+    draw(&mut cx);
+    wait(&mut cx, 40);
+    assert_eq!(notified.get(), 0, "the step comes 100 ms after the last paint");
+    wait(&mut cx, 60);
+    assert_eq!(notified.get(), 1, "no frame came: the spinners ask for their own");
+}

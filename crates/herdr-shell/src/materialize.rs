@@ -3408,12 +3408,50 @@ pub(crate) fn spin_layer(view: gpui::EntityId) -> AnyElement {
                     let _ = window.paint_svg(s.bounds, s.path, None, matrix, s.color, cx);
                 });
             }
-            wake_view_after(Duration::from_millis(100), window, cx);
+            wake_spins_after(Duration::from_millis(100), window, cx);
         },
     )
     .absolute()
     .size_full()
     .into_any_element()
+}
+
+thread_local! {
+    /// HERDR: when each ShellRoot's spinners take their next step, by the
+    /// executor's clock. Every frame of the window paints them, so each paint
+    /// moves the step: with output on screen (an agent working), spinners turn
+    /// on those frames instead of adding 10 of their own each second (a full
+    /// present each, about 30 ms under WSLg).
+    static SPIN_WAKES: RefCell<std::collections::HashMap<gpui::EntityId, std::time::Instant>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// Draws the view being rendered again `delay` after its last paint. Unlike
+/// [`wake_view_after`], a later call moves the wake later: one timer per view
+/// sleeps again until no paint came in its wait.
+pub fn wake_spins_after(delay: Duration, window: &Window, cx: &mut App) {
+    if checking() {
+        return;
+    }
+    let view = window.current_view();
+    let at = cx.background_executor().now() + delay;
+    if SPIN_WAKES.with(|wakes| wakes.borrow_mut().insert(view, at)).is_some() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let mut wait = delay;
+        loop {
+            cx.background_executor().timer(wait).await;
+            let now = cx.background_executor().now();
+            match SPIN_WAKES.with(|wakes| wakes.borrow().get(&view).copied()) {
+                Some(at) if at > now => wait = at - now,
+                _ => break,
+            }
+        }
+        SPIN_WAKES.with(|wakes| wakes.borrow_mut().remove(&view));
+        cx.update(|cx| cx.notify(view));
+    })
+    .detach();
 }
 
 /// Draws the view being rendered again after `delay`, once, however many of
