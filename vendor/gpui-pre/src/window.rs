@@ -2077,10 +2077,13 @@ impl Window {
                 }
 
                 let should_draw = invalidator.is_dirty() || force_render;
+                // HERDR: high-rate input keeps presenting, but not on Linux, where no display
+                // clock depends on it and each present of the unchanged scene costs a full
+                // frame (about 25 ms under WSLg): after a drag or fast wheel input, up to 1 s of them.
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
                     || scene_animation_interval.get().is_some()
-                    || high_rate_input;
+                    || (!cfg!(any(target_os = "linux", target_os = "freebsd")) && high_rate_input);
                 if should_draw {
                     measure("frame duration", || {
                         handle
