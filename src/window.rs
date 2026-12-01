@@ -6256,9 +6256,11 @@ impl Render for AppWindow {
                 }
             }))
             // Ctrl (Cmd) alone shows links in the pane under the pointer, focused or not.
-            .on_modifiers_changed(cx.listener(|this, _: &ModifiersChangedEvent, _, cx| {
+            // Shift or Alt alone change nothing on screen: no redraw.
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, _, cx| {
                 for t in this.terms.values() {
-                    if t.view.read(cx).hovered() {
+                    let view = t.view.read(cx);
+                    if view.hovered() && view.links_change_with(&ev.modifiers) {
                         t.view.update(cx, |_, cx| cx.notify());
                     }
                 }

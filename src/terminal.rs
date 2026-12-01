@@ -1110,10 +1110,16 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Redraws only when there was a selection: typing calls this for every key,
+    /// and an unchanged frame costs a full present (about 30 ms under WSLg) that
+    /// the echo then waits behind.
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        let had = self.grid.borrow().vt.has_selection() || self.published_selection.is_some();
         self.grid.borrow_mut().vt.clear_selection();
         self.selection_changed(cx);
-        cx.notify();
+        if had {
+            cx.notify();
+        }
     }
 
     /// Opens the find bar inside this terminal view. Keeping the input entity
@@ -1258,7 +1264,13 @@ impl TerminalView {
         }
         let bytes = key_bytes_with_alt_override(&mut self.grid.borrow_mut().vt, ev, force_alt);
         if let Some(bytes) = bytes {
+            // Sending scrolls the view to the bottom. Redraw only when that moved
+            // it: the echo redraws the rest.
+            let before = self.scroll_metrics().map(|m| m.from_bottom);
             self.send(&bytes);
+            if self.scroll_metrics().map(|m| m.from_bottom) != before {
+                cx.notify();
+            }
             return true;
         }
         false
@@ -1273,6 +1285,9 @@ impl TerminalView {
             return;
         }
         let up = steps.y > 0;
+        // Only a move of the view changes what shows: the program redraws for
+        // the input it gets, and nothing moves at either end of the history.
+        let before = scroll_position(&g.vt);
         if g.vt.mouse_tracking() {
             let ((x, y), size) = mouse_at(&g, ev.position);
             let out = scroll_mouse_bytes(&mut g.vt, steps, ev.modifiers, x, y, size);
@@ -1297,9 +1312,12 @@ impl TerminalView {
         } else {
             g.vt.scroll_viewport(if up { -(n as isize) } else { n as isize });
         }
+        let moved = scroll_position(&g.vt) != before;
         drop(g);
         self.publish_scroll_if_changed(cx);
-        cx.notify();
+        if moved {
+            cx.notify();
+        }
     }
 
     pub fn scroll_history(&mut self, target: ScrollTarget, cx: &mut Context<Self>) {
@@ -1382,6 +1400,12 @@ impl TerminalView {
     /// The pointer is over the pane: pressing or letting go of the link key redraws it.
     pub fn hovered(&self) -> bool {
         self.grid.borrow().hover.is_some()
+    }
+
+    /// Whether a change to `modifiers` changes the links this terminal shows: Ctrl
+    /// (Cmd) alone shows them, and a shown link must go.
+    pub fn links_change_with(&self, modifiers: &Modifiers) -> bool {
+        link_mods(modifiers) || self.link.is_some()
     }
 
     fn link_query(&self, pos: Point<Pixels>) -> (Option<(LinkTarget, vt::Spans)>, LinkQuery) {
@@ -1877,6 +1901,12 @@ fn mouse_mods(m: Modifiers) -> GhosttyMods {
         mods |= GHOSTTY_MODS_CTRL as GhosttyMods;
     }
     mods
+}
+
+/// The view's place in the history: total rows, top row, rows shown.
+fn scroll_position(vt: &vt::Vt) -> (u64, u64, u64) {
+    let sb = vt.scrollbar();
+    (sb.total, sb.offset, sb.len)
 }
 
 fn link_mods(m: &Modifiers) -> bool {
@@ -4176,6 +4206,51 @@ mod tests {
             }
             assert!(terminal.copy(cx));
             assert_eq!(cx.read_from_clipboard().unwrap().text().as_deref(), Some("world\nsecond"));
+        });
+    }
+
+    /// A redraw costs a full present (about 30 ms under WSLg): keys, the wheel and
+    /// modifiers ask for one only when something on screen changes.
+    #[gpui::test]
+    fn keys_wheel_and_modifiers_redraw_only_on_change(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+        let notified = Rc::new(Cell::new(0));
+        let _observed = cx.update(|cx| {
+            let notified = notified.clone();
+            cx.observe(&terminal, move |_, _| notified.set(notified.get() + 1))
+        });
+        let (_, cx) = cx.add_window_view(|_, _| gpui::Empty);
+        let key = |key: &str| KeyDownEvent { keystroke: Keystroke::parse(key).unwrap(), is_held: false, prefer_character_input: false };
+        let wheel = |lines: f32| ScrollWheelEvent {
+            position: point(px(1.0), px(1.0)),
+            delta: ScrollDelta::Lines(point(0.0, lines)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+        };
+        let redraws = |cx: &mut VisualTestContext, f: &dyn Fn(&mut super::TerminalView, &mut Window, &mut Context<super::TerminalView>)| {
+            let before = notified.get();
+            cx.update(|window, app| terminal.update(app, |terminal, cx| f(terminal, window, cx)));
+            cx.run_until_parked();
+            notified.get() - before
+        };
+
+        redraws(cx, &|terminal, _, _| terminal.grid.borrow_mut().vt.write("line\r\n".repeat(10).as_bytes()));
+        assert_eq!(redraws(cx, &|t, w, cx| t.key_down(&key("x"), w, cx)), 0, "a key without a selection");
+        assert_eq!(redraws(cx, &|t, w, cx| t.scroll(&wheel(-3.0), w, cx)), 0, "the wheel at the bottom");
+        assert!(redraws(cx, &|t, w, cx| t.scroll(&wheel(3.0), w, cx)) > 0, "the wheel moving the view");
+        assert!(redraws(cx, &|t, w, cx| t.scroll(&wheel(-3.0), w, cx)) > 0, "the wheel moving the view back down");
+        redraws(cx, &|t, _, cx| t.select_all(cx));
+        assert!(redraws(cx, &|t, w, cx| t.key_down(&key("x"), w, cx)) > 0, "a key clearing a selection");
+
+        let link_key = if cfg!(target_os = "macos") { Modifiers::command() } else { Modifiers::control() };
+        cx.update(|_, app| {
+            let terminal = terminal.read(app);
+            assert!(!terminal.links_change_with(&Modifiers::shift()), "Shift alone shows no link");
+            assert!(terminal.links_change_with(&link_key), "Ctrl (Cmd) alone shows links");
         });
     }
 

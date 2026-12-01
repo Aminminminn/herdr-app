@@ -1503,6 +1503,12 @@ impl Vt {
         unsafe { ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_SELECTION, std::ptr::null()) };
     }
 
+    /// Whether libghostty holds a selection, even one `selection_positions` can't
+    /// place (it ends outside the screen and history).
+    pub fn has_selection(&self) -> bool {
+        self.selection().is_some()
+    }
+
     pub fn write(&mut self, bytes: &[u8]) {
         self.placements_cache.get_mut().take();
         self.win32.watch(bytes);
