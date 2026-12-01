@@ -182,8 +182,8 @@ struct Grid {
     /// coordinates (wider than the few px drawn).
     thumb: Option<Bounds<Pixels>>,
     track: Option<Bounds<Pixels>>,
-    /// Each row's drawing by position, kept while the row is the same (`Rc`).
-    painted: Vec<(Rc<Vec<vt::Cell>>, Vec<RowOp>, Option<usize>)>,
+    /// Each row's drawing by position, kept by `keep_rows` while the row's content is the same.
+    painted: Vec<Painted<Vec<RowOp>>>,
     /// Font size, cell size, cell font, bold weight, loaded fonts, `font_ligatures`, and `terminal_rtl` used to draw.
     painted_with: (u32, Size<Pixels>, Font, u16, u64, bool, bool),
 }
@@ -2878,6 +2878,47 @@ fn padding_runs(frame: &vt::Frame, base: Option<Rgb>, mut paint: impl FnMut(Grid
     }
 }
 
+/// A row's drawing as painted last: the row, its drawing, the cursor column it was built around.
+type Painted<T> = (Rc<Vec<vt::Cell>>, T, Option<usize>);
+
+/// The drawing of each of `rows`: kept from `old` when a row of the same content
+/// was drawn around the same cursor column, wherever it was (output and the view
+/// scroll rows as a whole), else made by `build`.
+fn keep_rows<T>(
+    old: Vec<Painted<T>>,
+    rows: &[Rc<Vec<vt::Cell>>],
+    column: impl Fn(usize) -> Option<usize>,
+    mut build: impl FnMut(&Rc<Vec<vt::Cell>>, Option<usize>) -> T,
+) -> Vec<Painted<T>> {
+    let mut old: Vec<Option<Painted<T>>> = old.into_iter().map(Some).collect();
+    // Rows move together: where the last moved row came from guides the next one.
+    let mut shift = 0isize;
+    let mut out = Vec::with_capacity(rows.len());
+    for (y, row) in rows.iter().enumerate() {
+        let column = column(y);
+        let same = |p: &Option<Painted<T>>, content: bool| {
+            p.as_ref().is_some_and(|(r, _, c)| *c == column && (Rc::ptr_eq(r, row) || content && **r == **row))
+        };
+        let guess = y.checked_add_signed(shift).filter(|&i| i < old.len());
+        let found = if old.get(y).is_some_and(|p| same(p, false)) {
+            Some(y)
+        } else if let Some(i) = guess.filter(|&i| same(&old[i], true)) {
+            Some(i)
+        } else {
+            (0..old.len()).find(|&i| same(&old[i], true))
+        };
+        let kept = found.and_then(|i| {
+            shift = i as isize - y as isize;
+            old[i].take()
+        });
+        out.push(match kept {
+            Some((_, drawing, column)) => (row.clone(), drawing, column),
+            None => (row.clone(), build(row, column), column),
+        });
+    }
+    out
+}
+
 fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, frame: Option<vt::Frame>, window: &mut Window, cx: &mut App) {
     #[derive(PartialEq)]
     enum ImageLayer {
@@ -2980,31 +3021,19 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     }
 
     // Each row's drawing is built once and painted again while the row is the
-    // same (`Vt::frame` keeps a row libghostty didn't change): an agent's spinner
-    // line rebuilds one row, not the whole screen.
+    // same, also where it moved: an agent's spinner line rebuilds one row, and a
+    // scroll only the rows it brings in.
     let settings = crate::settings::get();
     let ligatures = settings.font_ligatures;
     let cursor = frame.cursor_cell.filter(|_| ligatures);
     // The whole cell font and the bold weight, so a weight change redraws kept rows too.
     let with = (crate::settings::font_size().to_bits(), cell, cell_font(false, false), settings.font_weight_bold, crate::settings::fonts_added(), ligatures, settings.terminal_rtl);
-    // When every row changed (output scrolling), nothing is kept: the next
-    // frame would find none of them the same.
     let mut painted = std::mem::take(&mut grid.borrow_mut().painted);
-    if grid.borrow().painted_with != with || frame.all {
+    if grid.borrow().painted_with != with {
         painted.clear();
     }
-    painted.truncate(frame.rows.len());
-    for (y, row) in frame.rows.iter().enumerate() {
-        let column = cursor.filter(|(_, cy)| *cy as usize == y).map(|(x, _)| x as usize);
-        if frame.all || painted.get(y).is_none_or(|(r, _, c)| !Rc::ptr_eq(r, row) || *c != column) {
-            let ops = row_ops(row, cell, column, window);
-            if y < painted.len() {
-                painted[y] = (row.clone(), ops, column);
-            } else {
-                painted.push((row.clone(), ops, column));
-            }
-        }
-    }
+    let column = |y: usize| cursor.filter(|(_, cy)| *cy as usize == y).map(|(x, _)| x as usize);
+    let painted = keep_rows(painted, &frame.rows, column, |row, column| row_ops(row, cell, column, window));
 
     let mut selection = Vec::new();
     for (y, (_, ops, _)) in painted.iter().enumerate() {
@@ -3675,6 +3704,30 @@ mod tests {
         ] {
             assert_eq!(scroll_state_changed(previous, current), changed, "{previous:?} -> {current:?}");
         }
+    }
+
+    #[test]
+    fn rows_keep_their_drawing_where_they_moved() {
+        use crate::vt::Cell;
+        use std::rc::Rc;
+        let row = |text: &str| Rc::new(text.chars().map(|c| Cell { text: c.to_string(), ..Default::default() }).collect::<Vec<_>>());
+        let (a, b, c, d) = (row("a"), row("b"), row("c"), row("d"));
+        let mut built = Vec::new();
+        let mut build = |r: &Rc<Vec<Cell>>, _: Option<usize>| {
+            built.push(r[0].text.clone());
+            r[0].text.clone()
+        };
+        let first = super::keep_rows(Vec::new(), &[a, b.clone(), c], |_| None, &mut build);
+        // Scrolled one line: b moved up, c was drawn again by its program (a new
+        // `Rc`, the same content), d is new.
+        let c_again = row("c");
+        let second = super::keep_rows(first, &[b.clone(), c_again.clone(), d.clone()], |_| None, &mut build);
+        assert_eq!(second.iter().map(|p| p.1.as_str()).collect::<Vec<_>>(), ["b", "c", "d"]);
+        assert!(Rc::ptr_eq(&second[1].0, &c_again), "a kept drawing follows the row's new `Rc`");
+        // The cursor moved onto row 0: only that row is built again.
+        let third = super::keep_rows(second, &[b, c_again, d], |y| (y == 0).then_some(0), &mut build);
+        assert_eq!(third[0].2, Some(0));
+        assert_eq!(built, ["a", "b", "c", "d", "b"]);
     }
 
     #[test]

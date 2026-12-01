@@ -151,10 +151,9 @@ pub struct Cursor {
 }
 
 pub struct Frame {
-    /// A row that didn't change since the last frame is the same `Rc`.
+    /// A row that didn't change since the last frame is the same `Rc`, also when it
+    /// moved (output or the view scrolled).
     pub rows: Vec<Rc<Vec<Cell>>>,
-    /// Every row changed (output scrolled, a resize, new colors): none is kept.
-    pub all: bool,
     pub cursor: Option<Cursor>,
     /// The cursor's cell even when the program hides it (agents draw their
     /// own): where input methods put their candidate window.
@@ -1881,7 +1880,12 @@ impl Vt {
                             row.push(self.read_cell(fg_default, &colors.palette, selected && x >= sel.start_x && x <= sel.end_x));
                             x += 1;
                         }
-                        Rc::new(row)
+                        // libghostty marks every row dirty when the view scrolls: a row
+                        // read again as it was stays the same `Rc`, so its drawing is kept.
+                        match known.then(|| self.seen.get(&id.bits)).flatten() {
+                            Some((old, _)) if **old == row => old.clone(),
+                            _ => Rc::new(row),
+                        }
                     }
                 };
                 if known {
@@ -1909,7 +1913,7 @@ impl Vt {
             self.rendered_alt = self.shared.captured_alt;
             ghostty_render_state_clean(state);
             let cursor_cell = cur.viewport_has_value.then_some((cur.viewport_x, cur.viewport_y));
-            Frame { rows, all, cursor, cursor_cell, bg: bg_default, alt_screen: self.shared.captured_alt, search_spans: self.search_spans.clone() }
+            Frame { rows, cursor, cursor_cell, bg: bg_default, alt_screen: self.shared.captured_alt, search_spans: self.search_spans.clone() }
         }
     }
 
@@ -1949,9 +1953,18 @@ impl Vt {
                 let mut len: u32 = 0;
                 ghostty_render_state_row_cells_get(c, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &mut len as *mut _ as *mut c_void);
                 if len > 0 {
-                    let mut cps = vec![0u32; len as usize];
+                    // Most cells hold one code point: read them on the stack, not in a
+                    // `Vec` per cell (a scroll reads every cell on screen again).
+                    let mut small = [0u32; 8];
+                    let mut large = Vec::new();
+                    let cps: &mut [u32] = if len as usize <= small.len() {
+                        &mut small[..len as usize]
+                    } else {
+                        large.resize(len as usize, 0);
+                        &mut large
+                    };
                     ghostty_render_state_row_cells_get(c, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, cps.as_mut_ptr() as *mut c_void);
-                    text = cps.into_iter().filter_map(char::from_u32).collect();
+                    text = cps.iter().copied().filter_map(char::from_u32).collect();
                 }
             }
 
@@ -2541,9 +2554,47 @@ mod tests {
         assert!(same(0) && same(2), "untouched rows aren't read again");
         assert!(!same(1));
         assert!(after.rows[1].iter().map(|c| c.text.as_str()).collect::<String>().starts_with("changed"));
+        vt.write(b"\x1b[4;1H\x1b[31mred\x1b[0m");
+        let red = vt.frame();
         vt.write(b"\x1b]4;1;rgb:12/34/56\x1b\\");
         let recolored = vt.frame();
-        assert!(!Rc::ptr_eq(&after.rows[0], &recolored.rows[0]), "a palette change reads every row");
+        assert_eq!(recolored.rows[3][0].fg, Rgb(0x12, 0x34, 0x56), "a palette change reads every row");
+        assert!(!Rc::ptr_eq(&red.rows[3], &recolored.rows[3]));
+        assert!(Rc::ptr_eq(&red.rows[0], &recolored.rows[0]), "a row read again as it was is kept");
+    }
+
+    /// `cargo test --release --bin herdr-app -- --ignored frame_time --nocapture`
+    #[test]
+    #[ignore = "a timing, not a check"]
+    fn frame_time_while_the_view_scrolls() {
+        let mut vt = Vt::new(240, 48);
+        for i in 0..3000 {
+            vt.write(format!("\x1b[1m\u{23fa}\x1b[0m line {i} \x1b[48;2;61;1;0m\x1b[38;2;255;220;220m- removed {} \x1b[0m the agent read the diff and wrote a patch\r\n", "x".repeat(i % 90)).as_bytes());
+        }
+        vt.frame();
+        let frames = 400;
+        let started = Instant::now();
+        for i in 0..frames {
+            vt.scroll_viewport(if (i / 100) % 2 == 0 { -3 } else { 3 });
+            std::hint::black_box(vt.frame());
+        }
+        eprintln!("Vt::frame while scrolling 240x48: {} us", started.elapsed().as_micros() / frames);
+    }
+
+    #[test]
+    fn rows_keep_their_rc_when_the_view_scrolls() {
+        let mut vt = Vt::new(20, 4);
+        for i in 0..12 {
+            vt.write(format!("line {i}\r\n").as_bytes());
+        }
+        let bottom = vt.frame();
+        vt.scroll_viewport(-1);
+        let up = vt.frame();
+        let text = |row: &Rc<Vec<Cell>>| row.iter().map(|c| c.text.as_str()).collect::<String>();
+        assert_eq!(text(&up.rows[1]), text(&bottom.rows[0]));
+        for y in 0..3 {
+            assert!(Rc::ptr_eq(&up.rows[y + 1], &bottom.rows[y]), "row {y} moved down one and is kept");
+        }
     }
 
     #[test]
