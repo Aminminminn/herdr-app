@@ -99,7 +99,7 @@ pub(crate) mod watch;
 pub use watch::application_file_counts;
 // HERDR: for the app's tests only (this workspace's own tests don't build in the app).
 #[doc(hidden)]
-pub use materialize::wake_spins_after;
+pub use materialize::{set_spin_step, wake_spins_after};
 
 pub use anyhow;
 pub use value::set_pixel_scale;

@@ -255,15 +255,51 @@ const OUTPUT_TICK: Duration = Duration::ZERO;
 /// 30 times a second there, as GPUI draws a window without focus by default.
 const BATTERY_TICK: Duration = Duration::from_micros(33_333);
 
+/// The wait under WSL once the window has had no focus for `WSL_UNFOCUSED_AFTER`:
+/// output draws at most about 10 times a second there. Each frame is read back from
+/// the GPU and copied to the compositor, about 30 ms of the main thread at full size,
+/// so an agent streaming in a window nobody types in cost a third of a core.
+const WSL_UNFOCUSED_TICK: Duration = Duration::from_millis(100);
+
+/// How long the window must be without focus before output slows under WSL: a
+/// quick look at another window keeps the full rate.
+const WSL_UNFOCUSED_AFTER: Duration = Duration::from_secs(2);
+
 /// Whether the window has focus; `AppWindow` sets it.
 static WINDOW_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-pub fn set_window_active(active: bool) {
+thread_local! {
+    /// When the window lost its focus, while it has none.
+    static INACTIVE_SINCE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// The window gained or lost the focus. Output that waits for a slower tick
+/// draws at once when the window gains it.
+pub fn set_window_active(active: bool, cx: &mut gpui::App) {
     WINDOW_ACTIVE.store(active, Ordering::Relaxed);
+    INACTIVE_SINCE.with(|since| since.set((!active).then(Instant::now)));
+    if active {
+        flush_output_clock(cx);
+    }
 }
 
 fn output_tick() -> Duration {
-    if !WINDOW_ACTIVE.load(Ordering::Relaxed) && crate::power::on_battery() { BATTERY_TICK } else { OUTPUT_TICK }
+    let inactive_for = INACTIVE_SINCE.with(std::cell::Cell::get).map(|since| since.elapsed());
+    let active = WINDOW_ACTIVE.load(Ordering::Relaxed);
+    output_tick_for(active, inactive_for, || crate::power::on_battery(), crate::wsl::is_wsl())
+}
+
+/// The output tick for a window with or without focus, on battery or under WSL.
+fn output_tick_for(active: bool, inactive_for: Option<Duration>, on_battery: impl Fn() -> bool, wsl: bool) -> Duration {
+    if active {
+        OUTPUT_TICK
+    } else if wsl && inactive_for.is_some_and(|d| d >= WSL_UNFOCUSED_AFTER) {
+        WSL_UNFOCUSED_TICK
+    } else if on_battery() {
+        BATTERY_TICK
+    } else {
+        OUTPUT_TICK
+    }
 }
 
 thread_local! {
@@ -6413,6 +6449,21 @@ mod tests {
         });
         cx.run_until_parked();
         terminal.read_with(cx, |terminal, _| assert!(terminal.queued.borrow().is_none(), "both pastes and the input went out"));
+    }
+
+    #[test]
+    fn output_waits_longer_only_in_a_window_without_focus() {
+        let never = || false;
+        let always = || true;
+        use std::time::Duration;
+        let long = Some(Duration::from_secs(5));
+        assert_eq!(super::output_tick_for(true, None, always, true), super::OUTPUT_TICK);
+        assert_eq!(super::output_tick_for(false, long, never, false), super::OUTPUT_TICK);
+        assert_eq!(super::output_tick_for(false, long, always, false), super::BATTERY_TICK);
+        // Under WSL, only after a while without focus: a quick look elsewhere keeps the rate.
+        assert_eq!(super::output_tick_for(false, Some(Duration::from_millis(500)), never, true), super::OUTPUT_TICK);
+        assert_eq!(super::output_tick_for(false, long, never, true), super::WSL_UNFOCUSED_TICK);
+        assert_eq!(super::output_tick_for(false, long, always, true), super::WSL_UNFOCUSED_TICK);
     }
 
     #[gpui::test]

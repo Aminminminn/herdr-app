@@ -4623,7 +4623,7 @@ impl AppWindow {
         let active = window.is_window_active();
         if active != self.window_active {
             self.window_active = active;
-            crate::terminal::set_window_active(active);
+            crate::terminal::set_window_active(active, cx);
             if active {
                 // Under WSL: the person may come back from Windows' theme settings.
                 crate::wsl::refresh_windows_theme();

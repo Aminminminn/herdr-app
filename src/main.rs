@@ -208,6 +208,7 @@ fn main() {
     }
     update::start();
     wsl::prestart_raiser();
+    wsl::pace_spinners();
     telemetry::start(settings::telemetry_setting(&person));
     bench::start();
     if let Err(e) = mods::write_workspace() {

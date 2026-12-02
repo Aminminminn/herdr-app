@@ -517,6 +517,16 @@ fn raise(request: &str, clicked: std::time::Instant) -> bool {
     false
 }
 
+/// Under WSL, every frame is read back from the GPU and copied to the compositor:
+/// about 30 ms of the main thread for a full-size window. Spinners step every
+/// 180 ms there instead of 100 ms, which halves their frames; 180 ms splits the
+/// 900 ms turn of the shipped spinners in 5 even steps.
+pub fn pace_spinners() {
+    if is_wsl() {
+        gpui_shell::set_spin_step(Duration::from_millis(180));
+    }
+}
+
 /// Whether the app runs under WSL: a Linux build that sees the name of its WSL
 /// distribution, the Windows interop of WSL (`WSLInterop`, or `WSLInterop-late` with
 /// systemd), or the WSL kernel. A program that systemd or `env -i` starts has no

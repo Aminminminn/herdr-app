@@ -1791,7 +1791,7 @@ fn materialize_media_component(
                 let turn = (loop_clock_ms() % ms) / ms;
                 image = image.with_transformation(gpui::Transformation::rotate(gpui::radians((turn * std::f64::consts::TAU) as f32)));
                 // ~10 fps: a small spinner looks the same, and each step redraws its whole view.
-                wake_view_after(Duration::from_millis(100), window, cx);
+                wake_view_after(spin_step(), window, cx);
             }
             image.into_any_element()
         }
@@ -3386,6 +3386,20 @@ fn spin_slot(
     slot.into_any_element()
 }
 
+/// HERDR: the time between two steps of a `spin` spinner, in ms (see [`set_spin_step`]).
+static SPIN_STEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(100);
+
+/// HERDR: sets the time between two steps of a `spin` spinner, 100 ms by default. A
+/// host whose frames cost more (each one read back from the GPU) takes longer steps.
+pub fn set_spin_step(step: Duration) {
+    let ms = u64::try_from(step.as_millis()).unwrap_or(u64::MAX).clamp(16, 1000);
+    SPIN_STEP_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn spin_step() -> Duration {
+    Duration::from_millis(SPIN_STEP_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// `view`'s spinners, turned to now; while there are any, the view this is
 /// drawn in (a ShellRoot) is woken for the next step.
 pub(crate) fn spin_layer(view: gpui::EntityId) -> AnyElement {
@@ -3408,7 +3422,7 @@ pub(crate) fn spin_layer(view: gpui::EntityId) -> AnyElement {
                     let _ = window.paint_svg(s.bounds, s.path, None, matrix, s.color, cx);
                 });
             }
-            wake_spins_after(Duration::from_millis(100), window, cx);
+            wake_spins_after(spin_step(), window, cx);
         },
     )
     .absolute()
