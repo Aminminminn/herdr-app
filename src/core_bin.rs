@@ -69,7 +69,15 @@ fn path_for_core(path: &std::ffi::OsStr, bin: &Path, hc_names: &[String]) -> Opt
     let dirs: Vec<PathBuf> = if path.is_empty() { Vec::new() } else { std::env::split_paths(path).collect() };
     // Relative entries (``, `.`) are another folder in each pane: assume an `hc` there.
     // Shells pick different names, so another folder is ours only if every `hc` in it is the core.
-    let hcs_in = |d: &Path| hc_names.iter().map(|name| d.join(name)).filter(|hc| hc.is_file()).collect::<Vec<_>>();
+    let windows_hcs = std::cell::OnceCell::new();
+    let hcs_in = |d: &Path| {
+        if crate::wsl::on_windows_drive(d)
+            && let Some(found) = windows_hcs.get_or_init(|| hcs_on_windows_drives(&dirs, hc_names)).get(d)
+        {
+            return found.clone();
+        }
+        hcs_in_dir(d, hc_names)
+    };
     let stop = dirs.iter().position(|d| d.is_relative() || !hcs_in(d).is_empty());
     if let Some(d) = stop.map(|i| &dirs[i])
         && d.is_absolute()
@@ -81,6 +89,30 @@ fn path_for_core(path: &std::ffi::OsStr, bin: &Path, hc_names: &[String]) -> Opt
     let others = |d: &&PathBuf| *d != dir;
     let dirs = before.iter().filter(others).map(PathBuf::as_path).chain([dir]).chain(after.iter().filter(others).map(PathBuf::as_path));
     std::env::join_paths(dirs).ok()
+}
+
+fn hcs_in_dir(dir: &Path, hc_names: &[String]) -> Vec<PathBuf> {
+    hc_names.iter().map(|name| dir.join(name)).filter(|hc| hc.is_file()).collect()
+}
+
+/// The `hc` files in the PATH folders on Windows drives under WSL, checked all at
+/// once, in parallel: WSL puts Windows' PATH after its own, a few dozen folders on
+/// drvfs, where each check costs about 2 ms. Empty elsewhere.
+fn hcs_on_windows_drives(dirs: &[PathBuf], hc_names: &[String]) -> std::collections::HashMap<PathBuf, Vec<PathBuf>> {
+    let windows: Vec<&PathBuf> = dirs.iter().filter(|d| crate::wsl::on_windows_drive(d)).collect();
+    std::thread::scope(|scope| {
+        let checks: Vec<_> = windows
+            .iter()
+            .map(|&dir| (dir, std::thread::Builder::new().spawn_scoped(scope, move || hcs_in_dir(dir, hc_names))))
+            .collect();
+        checks
+            .into_iter()
+            .map(|(dir, check)| {
+                let found = check.ok().and_then(|check| check.join().ok()).unwrap_or_else(|| hcs_in_dir(dir, hc_names));
+                (dir.clone(), found)
+            })
+            .collect()
+    })
 }
 
 /// The file names a shell runs for `hc`.
@@ -150,8 +182,16 @@ fn find_host(configured: Option<&str>) -> Option<PathBuf> {
     }
     // The quick places first; the login shell (slow) only if they have none.
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let quick: Vec<PathBuf> = dirs_on(&path).chain(usual_dirs(&home)).flat_map(|d| names(&d)).collect();
+    let quick: Vec<PathBuf> = quick_dirs(dirs_on(&path), usual_dirs(&home), crate::wsl::on_windows_drive).iter().flat_map(|d| names(d)).collect();
     pick(quick).or_else(|| pick(dirs_on(&login_shell_path()?).flat_map(|d| names(&d)).collect()))
+}
+
+/// The PATH folders, then the usual places. Under WSL, the PATH folders on Windows
+/// drives come last: each check there costs about 2 ms, and a launch from the Start
+/// menu, whose PATH lacks `~/.local/bin`, checked them all before the usual places.
+fn quick_dirs(path: impl Iterator<Item = PathBuf>, usual: Vec<PathBuf>, on_windows_drive: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let (windows, linux): (Vec<PathBuf>, Vec<PathBuf>) = path.partition(|d| on_windows_drive(d));
+    linux.into_iter().chain(usual).chain(windows).collect()
 }
 
 fn expand(p: &str, home: &Path) -> PathBuf {
@@ -412,6 +452,14 @@ mod tests {
             assert_eq!(core.hello["selected"], replacement);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn windows_drive_folders_are_searched_after_the_usual_places() {
+        let path = ["/usr/bin", "/mnt/c/Windows", "/bin", "/mnt/c/Tools"].map(PathBuf::from);
+        let usual = vec![PathBuf::from("/home/test/.local/bin")];
+        let order = quick_dirs(path.into_iter(), usual, |d| d.starts_with("/mnt/"));
+        assert_eq!(order, ["/usr/bin", "/bin", "/home/test/.local/bin", "/mnt/c/Windows", "/mnt/c/Tools"].map(PathBuf::from));
     }
 
     #[test]

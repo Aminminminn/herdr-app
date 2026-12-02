@@ -144,7 +144,7 @@ fn local_file<'a>(link: &'a str, cwd: Option<&Path>, guest: bool, remote: bool) 
     };
     // Windows ignores a trailing period when checking whether a path exists.
     if let Ok((host, path)) = paths(&full)
-        && !(cfg!(windows) && host.extension().is_some_and(|ext| ext.is_empty())) && host.exists()
+        && !(cfg!(windows) && host.extension().is_some_and(|ext| ext.is_empty())) && exists(&host)
     {
         return Some((host, path, link));
     }
@@ -153,7 +153,37 @@ fn local_file<'a>(link: &'a str, cwd: Option<&Path>, guest: bool, remote: bool) 
     let bare = without_suffix(full, !remote);
     if bare == full { return None; }
     let (host, path) = paths(Path::new(bare)).ok()?;
-    host.exists().then(|| (host, path, without_suffix(link, !remote)))
+    exists(&host).then(|| (host, path, without_suffix(link, !remote)))
+}
+
+/// How long the answer for a path on a Windows drive is kept.
+const KEEP_WINDOWS_ANSWER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether `path` exists. Under WSL, a path on a Windows drive is a round trip to
+/// Windows of about 2 ms per check, and holding Ctrl over a terminal resolves the
+/// link under the pointer on every frame: the answer there is kept for a second.
+fn exists(path: &Path) -> bool {
+    if !crate::wsl::on_windows_drive(path) {
+        return path.exists();
+    }
+    thread_local! {
+        static KNOWN: std::cell::RefCell<std::collections::HashMap<PathBuf, (std::time::Instant, bool)>> = Default::default();
+    }
+    KNOWN.with(|known| {
+        let mut known = known.borrow_mut();
+        let now = std::time::Instant::now();
+        if let Some(&(at, exists)) = known.get(path)
+            && now.duration_since(at) < KEEP_WINDOWS_ANSWER
+        {
+            return exists;
+        }
+        if known.len() >= 64 {
+            known.retain(|_, (at, _)| now.duration_since(*at) < KEEP_WINDOWS_ANSWER);
+        }
+        let exists = path.exists();
+        known.insert(path.to_path_buf(), (now, exists));
+        exists
+    })
 }
 
 fn expand_file(link: &str, cwd: Option<&Path>, guest: bool) -> Option<PathBuf> {
@@ -307,7 +337,7 @@ fn existing_file_url(link: &str, remote: bool) -> Option<PathBuf> {
     }
     let path = rest.split(['?', '#']).next()?;
     let exact = file_url_path(&decode_file_url_path(path)?);
-    if exact.exists() {
+    if exists(&exact) {
         return Some(exact);
     }
     if remote {
@@ -319,7 +349,7 @@ fn existing_file_url(link: &str, remote: bool) -> Option<PathBuf> {
         return None;
     }
     let file = file_url_path(&decode_file_url_path(bare)?);
-    file.exists().then_some(file)
+    exists(&file).then_some(file)
 }
 
 /// File rules see all file URIs. Only an empty authority or localhost

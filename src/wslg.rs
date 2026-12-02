@@ -25,16 +25,27 @@ fn window_title() -> String {
     WINDOW_TITLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_else(|| "Herdr".to_owned())
 }
 
-/// Runs a Windows program from WSL: by name on the PATH, else at its place in the
-/// Windows folder of drive C (a distribution can leave Windows' PATH out).
-fn windows_command(name: &str, in_windows: &str) -> std::process::Command {
-    let on_path = std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()));
-    if on_path {
-        crate::spawn::command(name)
-    } else {
-        crate::spawn::command(windows_folder_under(automount_root()).join(in_windows))
+/// Runs a Windows program from WSL: the first one on the PATH, else the one at its
+/// place in the Windows folder of drive C (a distribution can leave Windows' PATH
+/// out). The place is looked up once: Windows' folders are on drvfs, where each
+/// check costs about 2 ms, and a URL click looked through a few dozen of them.
+fn windows_command(name: &'static str, in_windows: &str) -> std::process::Command {
+    static FOUND: std::sync::Mutex<Vec<(&str, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+    let mut found = FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, program)) = found.iter().find(|(known, _)| *known == name) {
+        return crate::spawn::command(program);
     }
+    let on_path = std::env::var_os("PATH")
+        .and_then(|path| std::env::split_paths(&path).map(|dir| dir.join(name)).find(|program| program.is_file()));
+    let program = on_path.unwrap_or_else(|| windows_folder_under(automount_root()).join(in_windows));
+    found.push((name, program.clone()));
+    crate::spawn::command(program)
+}
+
+/// Whether `path` is on a Windows drive under WSL (`/mnt/c/...`): drvfs, where each
+/// file check is a round trip to Windows of about 2 ms.
+pub fn on_windows_drive(path: &Path) -> bool {
+    is_wsl() && path.starts_with(automount_root())
 }
 
 /// The standard output of `command`, or nothing when it cannot start or runs longer
