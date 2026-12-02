@@ -761,8 +761,12 @@ impl WgpuContext {
             || self.device.limits().max_storage_buffers_per_shader_stage == 0
     }
 
+    /// Whether windows rasterize subpixel text for this device.
     pub fn supports_dual_source_blending(&self) -> bool {
-        self.dual_source_blending
+        // HERDR: without storage buffers the renderer drops dual-source blending and
+        // draws subpixel glyphs with the mono pipeline, which reads one channel of them:
+        // text shifted by about a third of a pixel (WSL's d3d12 GL). Grayscale glyphs.
+        self.dual_source_blending && !self.uses_webgl_instance_data()
     }
 
     pub fn color_texture_format(&self) -> wgpu::TextureFormat {
