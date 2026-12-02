@@ -528,6 +528,30 @@ fn raise(request: &str, clicked: std::time::Instant) -> bool {
     false
 }
 
+/// Under WSL with the Windows GPU, loads Mesa's EGL driver and the D3D12 libraries on
+/// a thread while the app connects to its core: the window's EGL start then finds them
+/// loaded. Mesa's driver brings LLVM: it took about 255 ms to load after a boot (the
+/// files are read from the disk), 20-40 ms later. Call it after `use_core` sets PATH,
+/// as Mesa's start reads the environment.
+pub fn preload_gpu_libraries() {
+    #[cfg(target_os = "linux")]
+    if is_wsl() && std::env::var_os("GALLIUM_DRIVER").is_some_and(|driver| driver == "d3d12") {
+        let _ = std::thread::Builder::new().name("gpu-preload".into()).spawn(|| {
+            let started = Instant::now();
+            // The names that glvnd and Mesa's d3d12 driver load: a second load finds these.
+            for name in [c"libEGL.so.1", c"libEGL_mesa.so.0", c"libdxcore.so", c"libd3d12.so"] {
+                // SAFETY: these are libraries that the renderer loads anyway, and they stay loaded.
+                let loaded = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+                // SAFETY: as above. Lazy binding loads a library that leaves a symbol unresolved.
+                if loaded.is_null() && unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) }.is_null() {
+                    tracing::debug!("cannot load {name:?} ahead of the window");
+                }
+            }
+            tracing::info!("startup: GPU libraries loaded in {} ms", started.elapsed().as_millis());
+        });
+    }
+}
+
 /// Under WSL, every frame is read back from the GPU and copied to the compositor:
 /// about 30 ms of the main thread for a full-size window. Spinners step every
 /// 180 ms there instead of 100 ms, which halves their frames; 180 ms splits the

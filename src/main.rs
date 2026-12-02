@@ -186,6 +186,7 @@ fn main() {
     // Under WSL, Windows' theme is read while the app connects to its core. Its
     // thread reads PATH, so it starts after `use_core` sets it.
     wsl::watch_windows_theme(person.as_ref().map_or(true, |p| p.appearance == settings::Appearance::System));
+    wsl::preload_gpu_libraries();
     let core: Result<std::sync::Arc<hc::Core>, setup::Need> = match found {
         Err(error) => Err(setup::Need::Connect(error)),
         Ok(None) => Err(setup::Need::Install),
