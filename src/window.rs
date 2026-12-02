@@ -496,6 +496,8 @@ pub struct AppWindow {
     seen: BTreeSet<String>,
     bounds: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     hidden_fit: pane_size::HiddenFit,
+    /// Whether short turns size the hidden tabs that the last tick left.
+    hidden_fit_turns: bool,
     drag: Option<Drag>,
     written_layout: String,
     /// The shown layout as its file has it; `chrome` is this plus the clicks
@@ -633,6 +635,7 @@ impl AppWindow {
             seen,
             bounds: Default::default(),
             hidden_fit: Default::default(),
+            hidden_fit_turns: false,
             drag: None,
             written_layout: String::new(),
             file_chrome: default_layout("main"),
@@ -900,7 +903,7 @@ impl AppWindow {
                         None => this.tend_terminals(false, window, cx),
                     }
                     if changed { this.sync(window, cx); }
-                    this.fit_hidden_tabs(window, cx);
+                    this.fit_hidden_tabs_soon(window, cx);
                     this.flush_documents(refresh, window, cx);
                 }).is_err() { break; }
                 cx.background_executor().timer(Duration::from_millis(500)).await;

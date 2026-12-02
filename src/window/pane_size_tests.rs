@@ -188,19 +188,27 @@ fn hidden_tabs_follow(cx: &mut gpui::TestAppContext) {
         tab.root = root;
         tab.focus("a2");
         this.model.add_space("space", "test", "/", tab);
+        this.model.add_tab("space", super::Tab::new("tc", "", "c", "probe-c"));
+        this.model.add_tab("space", super::Tab::new("td", "", "d", "probe-d"));
         this.model.add_tab("space", super::Tab::new("tb", "", "b", "probe-b"));
         this.sync(window, cx);
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let dims = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, cx| ["a", "a2"].map(|p| this.terms[p].view.read(cx).dimensions()));
+    let last = |cx: &mut gpui::VisualTestContext| view.update(cx, |this, cx| this.terms["d"].view.read(cx).dimensions());
     let before = dims(cx);
+    let last_before = last(cx);
     cx.simulate_resize(size(px(1400.0), px(900.0)));
     cx.update(|window, cx| window.draw(cx).clear(cx));
     // The first tick after a change waits for the window to settle; the second sizes them.
-    view.update_in(cx, |this, window, cx| this.fit_hidden_tabs(window, cx));
+    assert!(!view.update_in(cx, |this, window, cx| this.fit_hidden_tabs(window, cx)));
     assert_eq!(dims(cx), before, "a tick right after a change must leave hidden tabs alone");
-    view.update_in(cx, |this, window, cx| this.fit_hidden_tabs(window, cx));
+    // Four hidden panes: three in one turn, the last in the next.
+    assert!(view.update_in(cx, |this, window, cx| this.fit_hidden_tabs(window, cx)), "a fourth pane waits for the next turn");
     let fitted = dims(cx);
+    assert_eq!(last(cx), last_before, "one turn sizes three hidden panes");
+    assert!(!view.update_in(cx, |this, window, cx| this.fit_hidden_tabs(window, cx)));
+    assert_ne!(last(cx), last_before, "the next turn sizes the rest");
     eprintln!("hidden tab: {before:?} before the window grew, {fitted:?} once it settled");
     assert_ne!(fitted, before, "a settled window must size the hidden tab's terminals");
     view.update_in(cx, |this, window, cx| {

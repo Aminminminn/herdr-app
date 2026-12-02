@@ -231,8 +231,17 @@ pub(super) enum HiddenFit {
     #[default]
     Unknown,
     Seen(Geometry),
+    /// Settled at this geometry: the hidden panes still to size, with their tabs.
+    Fitting(Geometry, std::collections::VecDeque<(String, String)>),
     Done(Geometry),
 }
+
+/// How many hidden terminals one turn sizes. Each one rewraps its history: a long
+/// one took 0.5-2.6 ms, and 10-20 agents sized in one turn held a frame 20-50 ms.
+const HIDDEN_FITS_PER_TURN: usize = 3;
+
+/// The wait between two turns that size hidden terminals.
+const HIDDEN_FIT_GAP: std::time::Duration = std::time::Duration::from_millis(20);
 
 impl AppWindow {
     pub(super) fn initial_size(&self, root: &Node, pane: &str, window: &Window) -> Option<(u16, u16)> {
@@ -290,28 +299,67 @@ impl AppWindow {
     /// after the window changed size draws its old screens, then jumps once the programs
     /// redraw. Once the window settles (the same at two ticks), they are sized as their
     /// panes would be, so the programs redraw out of sight.
-    pub(super) fn fit_hidden_tabs(&mut self, window: &Window, cx: &App) {
-        let Some((_, area)) = self.context_area() else { return };
+    /// A few per turn (`HIDDEN_FITS_PER_TURN`). Returns whether hidden panes remain
+    /// to size at this geometry.
+    pub(super) fn fit_hidden_tabs(&mut self, window: &Window, cx: &App) -> bool {
+        let Some((_, area)) = self.context_area() else { return false };
         let cell = crate::terminal::cell_size(window);
         let now = (area, cell);
-        match self.hidden_fit {
-            HiddenFit::Done(g) if g == now => return,
-            HiddenFit::Seen(g) if g == now => self.hidden_fit = HiddenFit::Done(now),
+        let active = self.model.active_tab().map(|t| t.id.clone());
+        let mut queue = match std::mem::take(&mut self.hidden_fit) {
+            HiddenFit::Done(g) if g == now => {
+                self.hidden_fit = HiddenFit::Done(now);
+                return false;
+            }
+            HiddenFit::Fitting(g, queue) if g == now => queue,
+            HiddenFit::Seen(g) if g == now => self
+                .model
+                .tabs()
+                .filter(|t| Some(&t.id) != active.as_ref())
+                .flat_map(|tab| tab.shown().panes().into_iter().map(|pane| (tab.id.clone(), pane.id.clone())))
+                .collect(),
             _ => {
                 self.hidden_fit = HiddenFit::Seen(now);
-                return;
+                return false;
+            }
+        };
+        let scale = window.scale_factor();
+        let turn = HIDDEN_FITS_PER_TURN.min(queue.len());
+        for (tab, pane) in queue.drain(..turn) {
+            // A tab shown since then sizes its panes as it draws them.
+            if Some(&tab) == active.as_ref() {
+                continue;
+            }
+            if let Some(tab) = self.model.tab(&tab)
+                && let Some(t) = self.terms.get(&pane)
+                && let Some((cols, rows)) = self.shown_size(tab, &pane, window)
+            {
+                t.view.read(cx).fit(cols, rows, cell, scale);
             }
         }
-        let scale = window.scale_factor();
-        let active = self.model.active_tab().map(|t| t.id.clone());
-        for tab in self.model.tabs().filter(|t| Some(&t.id) != active.as_ref()) {
-            for pane in tab.shown().panes() {
-                if let Some(t) = self.terms.get(&pane.id)
-                    && let Some((cols, rows)) = self.shown_size(tab, &pane.id, window)
-                {
-                    t.view.read(cx).fit(cols, rows, cell, scale);
+        let more = !queue.is_empty();
+        self.hidden_fit = if more { HiddenFit::Fitting(now, queue) } else { HiddenFit::Done(now) };
+        more
+    }
+
+    /// Sizes hidden tabs at the tick, and the rest in short turns after it, so that
+    /// no frame waits for all of them.
+    pub(super) fn fit_hidden_tabs_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.fit_hidden_tabs(window, cx) || self.hidden_fit_turns {
+            return;
+        }
+        self.hidden_fit_turns = true;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(HIDDEN_FIT_GAP).await;
+                match this.update_in(cx, |this, window, cx| this.fit_hidden_tabs(window, cx)) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(_) => return,
                 }
             }
-        }
+            let _ = this.update(cx, |this, _| this.hidden_fit_turns = false);
+        })
+        .detach();
     }
 }
