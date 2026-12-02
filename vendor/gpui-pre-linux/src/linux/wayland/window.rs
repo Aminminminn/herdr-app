@@ -127,6 +127,9 @@ pub struct WaylandWindowState {
     maximized: bool,
     /// `Hidden` while the `xdg_toplevel` `suspended` state (xdg-shell v6) is set.
     visibility: WindowVisibility,
+    /// HERDR: the app knows that the window is out of sight (`set_hidden_hint`): it then
+    /// reports `Hidden` too, and its frame loop stays parked.
+    app_hidden: bool,
     tiling: Tiling,
     window_bounds: Bounds<Pixels>,
     client: WaylandClientStatePtr,
@@ -631,6 +634,7 @@ impl WaylandWindowState {
             fullscreen: false,
             maximized: false,
             visibility: WindowVisibility::Visible,
+            app_hidden: false,
             tiling: Tiling::default(),
             window_bounds: options.bounds,
             in_progress_configure: None,
@@ -1003,6 +1007,13 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn frame(&self, signal_at: Option<Instant>, signal_source: FrameRequestSource) {
+        // HERDR: a window that the app knows is out of sight draws nothing. Every wake
+        // (callback, ping, retry) comes here; clearing the hint draws again.
+        if self.state.borrow().app_hidden {
+            self.state.borrow_mut().callback_frame_at = None;
+            self.frame_loop.set(FrameLoop::Parked);
+            return;
+        }
         self.frame_loop.set(FrameLoop::Ticking);
         let mut state = self.state.borrow_mut();
         state.resize_throttle = false;
@@ -1121,6 +1132,8 @@ impl WaylandWindowStatePtr {
 
     pub fn schedule_frame(&self) {
         match self.frame_loop.get() {
+            // HERDR: no wake while out of sight: clearing the hint draws.
+            FrameLoop::Parked if self.state.try_borrow().is_ok_and(|state| state.app_hidden) => {}
             FrameLoop::Parked => {
                 self.frame_loop.set(FrameLoop::Scheduled);
                 self.scheduled_frame_at
@@ -1139,6 +1152,31 @@ impl WaylandWindowStatePtr {
     fn request_redraw(&self) {
         self.state.borrow_mut().redraw_requested = true;
         self.schedule_frame();
+    }
+
+    /// HERDR: see `PlatformWindow::set_hidden_hint`. The window keeps showing its last
+    /// frame while hidden, and draws a fresh one as soon as the hint clears. Returns
+    /// whether the visibility that the window reports changed; the caller reports it.
+    fn set_app_hidden(&self, hidden: bool) -> bool {
+        let mut state = self.state.borrow_mut();
+        if state.app_hidden == hidden {
+            return false;
+        }
+        state.app_hidden = hidden;
+        let changed = state.visibility.is_visible();
+        drop(state);
+        if !hidden {
+            self.request_redraw();
+        }
+        changed
+    }
+
+    /// HERDR: the keyboard or the pointer reached the window, so it is in sight, whatever
+    /// the app's hint said.
+    fn input_shows(&self) {
+        if self.set_app_hidden(false) {
+            self.report_visibility(WindowVisibility::Visible);
+        }
     }
 
     fn update_ime_enabled(&self) {
@@ -1191,7 +1229,9 @@ impl WaylandWindowStatePtr {
                     state.fullscreen = configure.fullscreen;
                     state.maximized = configure.maximized;
                     state.tiling = configure.tiling;
-                    let visibility_changed = state.visibility != configure.visibility;
+                    // HERDR: while the app's hint hides the window, it stays `Hidden`.
+                    let visibility_changed =
+                        !state.app_hidden && state.visibility != configure.visibility;
                     state.visibility = configure.visibility;
                     // Limit interactive resizes to once per vblank
                     let throttled = configure.resizing && state.resize_throttle;
@@ -1707,6 +1747,10 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn set_focused(&self, focus: bool) {
+        // HERDR: see `input_shows`.
+        if focus {
+            self.input_shows();
+        }
         self.state.borrow_mut().active = focus;
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
@@ -1719,6 +1763,10 @@ impl WaylandWindowStatePtr {
     }
 
     pub fn set_hovered(&self, focus: bool) {
+        // HERDR: see `input_shows`.
+        if focus {
+            self.input_shows();
+        }
         let callback = self.callbacks.borrow_mut().hover_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
@@ -1993,7 +2041,18 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn visibility(&self) -> WindowVisibility {
-        self.borrow().visibility
+        let state = self.borrow();
+        if state.app_hidden {
+            WindowVisibility::Hidden
+        } else {
+            state.visibility
+        }
+    }
+
+    fn set_hidden_hint(&self, hidden: bool) {
+        // GPUI's `Window::set_hidden_hint` reads the new visibility: the app calls it
+        // while it updates the window, which a report from here could not reach.
+        self.0.set_app_hidden(hidden);
     }
 
     fn is_hovered(&self) -> bool {

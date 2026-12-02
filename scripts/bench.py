@@ -178,6 +178,9 @@ def wheel(stop, lines=3, per_second=60):
 
 def env():
     e = dict(os.environ)
+    # Under WSL, the app would watch whether Windows hides the bench window and stop
+    # drawing then. `--env HERDR_APP_NO_WINDOW_WATCH=` turns the watch on.
+    e["HERDR_APP_NO_WINDOW_WATCH"] = "1"
     e.update(EXTRA_ENV)
     e.update(
         HERDR_APP_HOME=HOME,

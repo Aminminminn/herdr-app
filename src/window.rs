@@ -580,6 +580,7 @@ pub struct AppWindow {
     place_write: Option<Task<()>>,
     /// Tells mods when the window stops or starts being shown (`window().visible`).
     _visibility: Option<Subscription>,
+    _activation: Option<Subscription>,
 }
 
 impl AppWindow {
@@ -692,6 +693,7 @@ impl AppWindow {
             _place: None,
             place_write: None,
             _visibility: None,
+            _activation: None,
         };
         w._focus_lost = Some(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
         w._place = Some(cx.observe_window_bounds(window, |this, window, cx| {
@@ -706,6 +708,26 @@ impl AppWindow {
                 this.refresh_snapshot_mods(cx);
             }
         }));
+        // Under WSL: a helper reports when Windows hides the window, which WSLg does not.
+        // It finds the window as Windows' foreground window when the window becomes active.
+        if let Some(states) = crate::wsl::hidden::watch() {
+            w._activation = Some(cx.observe_window_activation(window, |_, window, _| {
+                if window.is_window_active() {
+                    crate::wsl::hidden::track();
+                }
+            }));
+            if window.is_window_active() {
+                crate::wsl::hidden::track();
+            }
+            w._tasks.push(cx.spawn_in(window, async move |this, cx| {
+                while let Ok(hidden) = states.recv().await {
+                    tracing::info!("windows {} the window", if hidden { "hides" } else { "shows" });
+                    if this.update_in(cx, |_, window, cx| window.set_hidden_hint(hidden, cx)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
         let closing = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
             // macOS: the red button hides the app instead, so alerts keep ringing;
@@ -4464,7 +4486,7 @@ impl AppWindow {
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
             Request::SetWindowTitle(title) => {
                 window.set_window_title(title.as_deref().unwrap_or("Herdr"));
-                crate::wsl::notify::set_window_title(title.as_deref());
+                crate::wsl::set_window_title(title.as_deref());
             }
             Request::SetBadge(text) => crate::badge::set(text.as_deref()),
             Request::Refresh => self.refresh_mods(cx),

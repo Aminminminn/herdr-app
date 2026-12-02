@@ -32,6 +32,8 @@ export XDG_STATE_HOME=$root/state
 export HERDR_APP_NO_SOUND=1
 # Under WSL, notifications would show on the real Windows desktop.
 export HERDR_APP_NO_NOTIFICATIONS=1
+# Under WSL, the window watch could take the real Herdr window for the sandbox's.
+export HERDR_APP_NO_WINDOW_WATCH=1
 
 # The private X display, once started (Weston picks the number).
 if [[ -f $root/display ]]; then export DISPLAY=$(cat "$root/display"); fi

@@ -2691,6 +2691,14 @@ impl Window {
         self.visibility.is_visible()
     }
 
+    /// HERDR: tells the platform that the window is out of sight, or in sight again
+    /// (see [`PlatformWindow::set_hidden_hint`]), and tells the visibility observers
+    /// when the platform follows it.
+    pub fn set_hidden_hint(&mut self, hidden: bool, cx: &mut App) {
+        self.platform_window.set_hidden_hint(hidden);
+        self.refresh_visibility(cx);
+    }
+
     /// Registers a callback to be invoked when the window's visibility changes.
     pub fn observe_window_visibility(
         &self,

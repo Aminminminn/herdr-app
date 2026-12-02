@@ -333,6 +333,8 @@ export function commands(): { name: string; args: { name: string; required: bool
  *  On Windows it is false when minimized or hidden. On X11 it is false when unmapped,
  *  and may be false when fully covered, depending on the window manager. On Wayland it
  *  stays true unless the compositor reports the xdg-shell `suspended` state (v6 or newer).
+ *  Under WSL, it is also false while Windows minimizes the window, shows another virtual
+ *  desktop or shows the lock screen.
  *  Check it from a timer to pause work when false and use `render` to restart when true.
  *  Null when there is no window (during `herdr-app check`): read it as `window()?.visible`. */
 export function window(): {

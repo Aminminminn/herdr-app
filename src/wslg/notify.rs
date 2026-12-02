@@ -20,9 +20,6 @@ const APP_ID: &str = "Herdr.WSL";
 /// described at its top.
 const SCRIPT: &str = include_str!("notify.ps1");
 
-/// The OS window's title, as mods set it: the helper finds Herdr's window by it.
-static WINDOW_TITLE: Mutex<Option<String>> = Mutex::new(None);
-
 /// The agents with a notification in Windows, by the notification's tag.
 static SHOWN: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
 
@@ -47,9 +44,8 @@ pub fn show(address: &str, title: &str, body: &str, silent: bool) {
     }
     let tag = tag(address);
     SHOWN.lock().unwrap_or_else(PoisonError::into_inner).insert(tag.clone(), address.to_owned());
-    let window_title = WINDOW_TITLE.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let silent = if silent { "1" } else { "0" };
-    send(request(&["show", &tag, silent, window_title.as_deref().unwrap_or("Herdr"), title, body]));
+    send(request(&["show", &tag, silent, &super::window_title(), title, body]));
 }
 
 /// Takes the agent's notification out of Windows' notification center: the person
@@ -62,11 +58,6 @@ pub fn withdraw(address: &str) {
     if SHOWN.lock().unwrap_or_else(PoisonError::into_inner).remove(&tag).is_some() {
         send(request(&["remove", &tag]));
     }
-}
-
-/// Keeps the OS window's title that a mod set; `None` is the default title.
-pub fn set_window_title(title: Option<&str>) {
-    *WINDOW_TITLE.lock().unwrap_or_else(PoisonError::into_inner) = title.map(str::to_owned);
 }
 
 fn send(line: String) {

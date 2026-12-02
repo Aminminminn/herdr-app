@@ -1335,6 +1335,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// The current [`WindowVisibility`]. Read once when the window is created;
     /// afterwards changes arrive through [`Self::on_visibility_change`].
     fn visibility(&self) -> WindowVisibility;
+    /// HERDR: a hint from the app that the window is out of sight although the platform
+    /// still presents it: under WSLg, Windows hides a window (another virtual desktop, the
+    /// lock screen) without telling the compositor. A platform that follows the hint reports
+    /// [`WindowVisibility::Hidden`] and draws no frames until the hint clears. The others
+    /// ignore it.
+    fn set_hidden_hint(&self, _hidden: bool) {}
     fn is_hovered(&self) -> bool;
     fn background_appearance(&self) -> WindowBackgroundAppearance;
     fn set_title(&mut self, title: &str);

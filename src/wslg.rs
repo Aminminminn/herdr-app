@@ -9,7 +9,21 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::time::{Duration, Instant};
 
+pub mod hidden;
 pub mod notify;
+
+/// The OS window's title, as mods set it: the helpers find Herdr's window by it.
+static WINDOW_TITLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Keeps the OS window's title that a mod set; `None` is the default title.
+pub fn set_window_title(title: Option<&str>) {
+    *WINDOW_TITLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = title.map(str::to_owned);
+}
+
+/// The OS window's title.
+fn window_title() -> String {
+    WINDOW_TITLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_else(|| "Herdr".to_owned())
+}
 
 /// Runs a Windows program from WSL: by name on the PATH, else at its place in the
 /// Windows folder of drive C (a distribution can leave Windows' PATH out).
