@@ -1791,14 +1791,20 @@ impl Vt {
     }
 
     /// Whether output since the last frame changed what's on screen: a title,
-    /// or a cursor parked where it was, needs no frame.
+    /// or a cursor parked where it was, needs no frame. Nor does output during a
+    /// synchronized update (mode 2026): the screen shows the state captured when
+    /// it began, which needs a frame only until it is drawn, and when the update
+    /// reaches its deadline.
     pub fn shows_change(&mut self) -> bool {
-        if self.shared.held_since.is_some() {
-            return true;
-        }
         unsafe {
             let state = self.shared.state;
-            self.shared.capture(self.term);
+            match self.shared.held_since {
+                Some(since) if since.elapsed() > MAX_HOLD => return true,
+                Some(_) => {}
+                None => {
+                    self.shared.capture(self.term);
+                }
+            }
             let mut dirty: GhosttyRenderStateDirty = GHOSTTY_RENDER_STATE_DIRTY_FULL;
             ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_DIRTY, &mut dirty as *mut _ as *mut c_void);
             dirty != GHOSTTY_RENDER_STATE_DIRTY_FALSE || self.drawable() != self.drawn
@@ -2477,6 +2483,36 @@ mod tests {
         assert!(f.rows[0][0].wide, "also after a reset");
         assert_eq!(f.rows[0][0].text, "\u{270d}\u{fe0f}");
         assert_eq!(f.rows[0][2].text, "!");
+    }
+
+    #[test]
+    fn output_during_a_synchronized_update_draws_only_what_it_captured() {
+        let mut vt = Vt::new(20, 3);
+        vt.write(b"before");
+        vt.frame();
+        // The update starts with nothing new on screen: no frame until it ends.
+        vt.write(b"\x1b[?2026h\r\x1b[Kmiddle");
+        assert!(!vt.shows_change());
+        vt.write(b" more");
+        assert!(!vt.shows_change());
+        vt.write(b"\x1b[?2026l");
+        assert!(vt.shows_change());
+        vt.frame();
+        // Output just before the update is drawn once, then the update waits.
+        vt.write(b"\r\x1b[Knew\x1b[?2026h\r\x1b[Kfinal");
+        assert!(vt.shows_change());
+        vt.frame();
+        vt.write(b"!");
+        assert!(!vt.shows_change());
+        // A cursor hidden just before the update is not a row change, yet shows.
+        vt.write(b"\x1b[?2026l");
+        vt.frame();
+        vt.write(b"\x1b[?25l\x1b[?2026hx");
+        assert!(vt.shows_change());
+        vt.frame();
+        // At its deadline the update shows.
+        vt.shared.held_since = Some(Instant::now() - MAX_HOLD - Duration::from_millis(1));
+        assert!(vt.shows_change());
     }
 
     #[test]
