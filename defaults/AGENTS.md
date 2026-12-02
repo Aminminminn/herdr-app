@@ -347,7 +347,8 @@ Properties any node can have:
   is optional). A mod that hands them to the system instead
   (`exec("notify-send", ...)`) closes itself at once
   with `closeOverlay(props().overlay)`. Under WSL, `notify-send` shows nothing:
-  see "Under WSL" in the Mods section for a Windows notification.
+  see "Under WSL" in the Mods section for a Windows notification. Herdr's own
+  agent alerts already reach Windows (see `sounds` in settings.json).
 - Colors are theme names (`border`, `accent`, `surface`, ...) or `#rrggbb[aa]`.
 
 A personal terminal menu replaces the whole menu; it doesn't merge items.
@@ -952,7 +953,11 @@ What's about the user, never a look:
 - `sounds`: `{ "enabled": true, "done": "<file>", "blocked": "<file>" }`.
   When an agent needs the person, or finishes while they aren't looking at
   it, Herdr plays a sound and (unless they're looking) posts a toast that
-  goes there when clicked. `done` / `blocked` replace the bundled MP3s
+  goes there when clicked. Under WSL, while the Herdr window isn't active,
+  Windows also shows it as a notification from "Herdr": a click brings Herdr
+  to the front at that agent, and looking at the agent takes it out of
+  Windows' notification center. Windows Settings > System > Notifications
+  turns them off. `done` / `blocked` replace the bundled MP3s
   (path absolute or relative to `~/.config/herdr-app`). Changes apply live,
   including the Play buttons in Settings > Alerts.
 - `core`: the herdr-core binary to use, when it isn't where Herdr looks

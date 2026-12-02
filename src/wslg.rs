@@ -9,6 +9,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::time::{Duration, Instant};
 
+pub mod notify;
+
 /// Runs a Windows program from WSL: by name on the PATH, else at its place in the
 /// Windows folder of drive C (a distribution can leave Windows' PATH out).
 fn windows_command(name: &str, in_windows: &str) -> std::process::Command {

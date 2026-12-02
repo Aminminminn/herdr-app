@@ -1925,6 +1925,8 @@ impl AppWindow {
         self.looked.retain(|a, _| looking.contains(a));
         let mut changed = false;
         for addr in looking {
+            // Under WSL: its alert leaves Windows' notification center.
+            crate::wsl::notify::withdraw(&addr);
             let Some(a) = self.model.agents.get(&addr) else { continue };
             let turn = a.turn;
             if a.word.is_none() || !self.live.contains_key(&addr) || self.looked.get(&addr) == Some(&turn) {
@@ -2637,6 +2639,12 @@ impl AppWindow {
             model::Alert::Blocked => (format!("{name} needs you"), "error"),
             model::Alert::Done => (format!("{name} finished"), "info"),
         };
+        // Under WSL, the toast is out of sight while the person is in another
+        // Windows app: Windows shows the alert too.
+        if !self.window_active {
+            let sounds = settings::get().sounds.enabled;
+            crate::wsl::notify::show(addr, &title, place.as_deref().unwrap_or(""), sounds);
+        }
         let notification = json!({
             "title": title, "body": place, "level": level,
             "action": { "name": "agent.focus", "args": { "terminal": addr } },
@@ -4454,7 +4462,10 @@ impl AppWindow {
             Request::Run { name, args } => self.run(&name, args, window, cx),
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
-            Request::SetWindowTitle(title) => window.set_window_title(title.as_deref().unwrap_or("Herdr")),
+            Request::SetWindowTitle(title) => {
+                window.set_window_title(title.as_deref().unwrap_or("Herdr"));
+                crate::wsl::notify::set_window_title(title.as_deref());
+            }
             Request::SetBadge(text) => crate::badge::set(text.as_deref()),
             Request::Refresh => self.refresh_mods(cx),
             Request::Control { cmd, reply } => {
