@@ -565,6 +565,10 @@ pub struct Vt {
     seen: HashMap<[u64; 2], (Rc<Vec<Cell>>, Option<(u16, u16)>)>,
     /// The width and colors they were read with: a change reads every row.
     seen_with: (u16, u64),
+    /// Whether the content may have changed since a frame last read the rows:
+    /// output, a resize or new colors. While it hasn't, a row that `seen` knows
+    /// is the same row, even when libghostty marks it dirty because the view moved.
+    content_changed: bool,
     placements_cache: RefCell<Option<Vec<Placement>>>,
     /// Whether the program wants win32 key events (Ghostty doesn't track it).
     pub win32: crate::win32_keys::Win32Input,
@@ -811,6 +815,7 @@ impl Vt {
                 rendered_alt: false,
                 seen: HashMap::new(),
                 seen_with: (0, 0),
+                content_changed: true,
                 placements_cache: RefCell::new(None),
                 win32: Default::default(),
             };
@@ -826,6 +831,7 @@ impl Vt {
             self.apply_theme();
             // Rows carry the theme's own colors too (the selection's).
             self.seen.clear();
+            self.content_changed = true;
         }
     }
 
@@ -1511,6 +1517,7 @@ impl Vt {
 
     pub fn write(&mut self, bytes: &[u8]) {
         self.placements_cache.get_mut().take();
+        self.content_changed = true;
         self.win32.watch(bytes);
         unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) };
         self.feed_search();
@@ -1529,6 +1536,7 @@ impl Vt {
             return;
         }
         self.placements_cache.get_mut().take();
+        self.content_changed = true;
         self.cols = cols;
         self.rows = rows;
         self.shared.size = GhosttySizeReportSize { rows, columns: cols, cell_width: cell_w.max(1), cell_height: cell_h.max(1) };
@@ -1850,7 +1858,8 @@ impl Vt {
                 self.shared.held_since = None;
             }
             let state = self.shared.state;
-            if self.shared.held_since.is_none() {
+            let updated = self.shared.held_since.is_none();
+            if updated {
                 self.shared.capture(self.term);
             }
 
@@ -1866,6 +1875,9 @@ impl Vt {
             let mut dirty: GhosttyRenderStateDirty = GHOSTTY_RENDER_STATE_DIRTY_FULL;
             ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_DIRTY, &mut dirty as *mut _ as *mut c_void);
             let all = dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL || with != self.seen_with;
+            // Only the view moved (a scroll): libghostty marks the whole state dirty, yet
+            // the rows it shows again are the ones read last frame.
+            let view_only = !self.content_changed && with == self.seen_with;
             let mut seen = HashMap::with_capacity(self.rows as usize);
             let mut rows = Vec::with_capacity(self.rows as usize);
             ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &mut self.rows_it as *mut _ as *mut c_void);
@@ -1876,9 +1888,10 @@ impl Vt {
                 let selection = selected.then_some((sel.start_x, sel.end_x));
                 let mut id = GhosttyRenderStateRowId::default();
                 let known = ghostty_render_state_row_get(self.rows_it, GHOSTTY_RENDER_STATE_ROW_DATA_ID, &mut id as *mut _ as *mut c_void) == GHOSTTY_SUCCESS;
-                // Everything changed: no row is kept (but each is remembered).
-                let mut row_dirty = true;
-                if !all {
+                // Everything changed: no row is kept (but each is remembered). Only the
+                // view moved: every row read last frame is kept.
+                let mut row_dirty = !view_only;
+                if !all && !view_only {
                     ghostty_render_state_row_get(self.rows_it, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &mut row_dirty as *mut _ as *mut c_void);
                 }
                 let same = (known && !row_dirty).then(|| self.seen.get(&id.bits)).flatten().filter(|(_, s)| *s == selection);
@@ -1906,6 +1919,9 @@ impl Vt {
                 rows.push(row);
             }
             (self.seen, self.seen_with) = (seen, with);
+            if updated {
+                self.content_changed = false;
+            }
 
             let mut cur = GhosttyRenderStateCursor { size: std::mem::size_of::<GhosttyRenderStateCursor>(), ..Default::default() };
             ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_CURSOR, &mut cur as *mut _ as *mut c_void);
@@ -2621,6 +2637,32 @@ mod tests {
             std::hint::black_box(vt.frame());
         }
         eprintln!("Vt::frame while scrolling 240x48: {} us", started.elapsed().as_micros() / frames);
+    }
+
+    #[test]
+    fn a_scroll_reads_only_the_rows_it_brings_and_they_match_a_full_read() {
+        let mut vt = Vt::new(20, 5);
+        for i in 0..30 {
+            vt.write(format!("line {i}\r\n").as_bytes());
+        }
+        let text = |frame: &Frame| frame.rows.iter().map(|row| row.iter().map(|c| c.text.as_str()).collect::<String>()).collect::<Vec<_>>();
+        let bottom = vt.frame();
+        vt.scroll_viewport(-3);
+        let up = vt.frame();
+        for y in 0..2 {
+            assert!(Rc::ptr_eq(&up.rows[y + 3], &bottom.rows[y]), "row {y} is taken as read");
+        }
+        // The same view, read in full.
+        vt.seen.clear();
+        vt.content_changed = true;
+        assert_eq!(text(&vt.frame()), text(&up));
+        // Output between two scrolls reads the rows again.
+        vt.write(b"\x1b[1;1Hchanged");
+        vt.scroll_viewport(-1);
+        let after = vt.frame();
+        vt.seen.clear();
+        vt.content_changed = true;
+        assert_eq!(text(&vt.frame()), text(&after));
     }
 
     #[test]
