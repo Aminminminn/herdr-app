@@ -314,6 +314,21 @@ pub fn next_frame() {
     FRAME.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Puts a terminal on the output clock. True when the clock was empty: the caller
+/// starts the tick. A terminal already waiting starts nothing, or each of its
+/// outputs would start a tick of its own, and output would draw at its own rate,
+/// only one tick late.
+fn join_output_clock(view: WeakEntity<TerminalView>) -> bool {
+    OUTPUT_CLOCK.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.iter().any(|w| w.entity_id() == view.entity_id()) {
+            return false;
+        }
+        c.push(view);
+        c.len() == 1
+    })
+}
+
 pub fn flush_output_clock(cx: &mut gpui::App) {
     for view in OUTPUT_CLOCK.with(|c| std::mem::take(&mut *c.borrow_mut())) {
         let _ = view.update(cx, |_, cx| cx.notify());
@@ -772,15 +787,7 @@ impl TerminalView {
             cx.notify();
             return;
         }
-        let me = cx.entity().downgrade();
-        let start = OUTPUT_CLOCK.with(|c| {
-            let mut c = c.borrow_mut();
-            if !c.iter().any(|w| w.entity_id() == me.entity_id()) {
-                c.push(me);
-            }
-            c.len() == 1
-        });
-        if start {
+        if join_output_clock(cx.entity().downgrade()) {
             let tick = output_tick();
             cx.spawn(async move |_, cx| {
                 cx.background_executor().timer(tick).await;
@@ -6749,5 +6756,23 @@ mod tests {
         assert_eq!(super::bidi_shift_x(&row, 5.0, 10.0, false), 35.0, "column 0 of the bottom row is logical column 3");
         assert_eq!(super::bidi_shift_x(&vt.viewport_row(0).unwrap(), 5.0, 10.0, false), 5.0, "a blank row is unchanged");
         assert!(vt.viewport_row(2).is_none());
+    }
+
+    /// Only the first terminal waiting starts a tick, also when it prints again
+    /// before the tick: otherwise a slower tick (on battery, under WSL without
+    /// focus) slows nothing.
+    #[gpui::test]
+    fn output_starts_the_tick_once_until_the_clock_flushes(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let first = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 5), cx));
+        let second = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t2".into(), (40, 5), cx));
+        cx.run_until_parked();
+        cx.update(super::flush_output_clock);
+        assert!(super::join_output_clock(first.downgrade()), "the first output starts the tick");
+        assert!(!super::join_output_clock(first.downgrade()), "more output from the same terminal waits for it");
+        assert!(!super::join_output_clock(second.downgrade()), "another terminal waits for it too");
+        cx.update(super::flush_output_clock);
+        assert!(super::join_output_clock(second.downgrade()), "after the tick, output starts the next one");
+        cx.update(super::flush_output_clock);
     }
 }
