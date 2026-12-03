@@ -37,16 +37,26 @@ fn enabled() -> bool {
 }
 
 /// Shows an alert about the agent at `address` as a Windows notification, in place
-/// of an earlier one about it. `silent` when Herdr plays its own sound.
-pub fn show(address: &str, title: &str, body: &str, silent: bool) {
+/// of an earlier one about it: its title, then `lines` (Windows shows two at most).
+/// `silent` when Herdr plays its own sound.
+pub fn show(address: &str, title: &str, lines: &[&str], silent: bool) {
     if !enabled() {
         return;
     }
     let tag = tag(address);
     SHOWN.lock().unwrap_or_else(PoisonError::into_inner).insert(tag.clone(), address.to_owned());
-    let silent = if silent { "1" } else { "0" };
-    send(request(&["show", &tag, silent, &super::window_title(), title, body]));
+    send(show_request(&tag, silent, &super::window_title(), title, lines));
 }
+
+fn show_request(tag: &str, silent: bool, window_title: &str, title: &str, lines: &[&str]) -> String {
+    let silent = if silent { "1" } else { "0" };
+    let mut fields = vec!["show", tag, silent, window_title, title];
+    fields.extend(lines.iter().take(MAX_LINES));
+    request(&fields)
+}
+
+/// The lines under a notification's title: Windows shows three texts at most.
+const MAX_LINES: usize = 2;
 
 /// Takes the agent's notification out of Windows' notification center: the person
 /// looks at the agent in Herdr.
@@ -190,6 +200,15 @@ fn quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notification_shows_its_title_then_two_lines_at_most() {
+        let fields = |lines: &[&str]| show_request("a1", true, "Herdr", "Claude Code asks for permission", lines).split('\t').map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(fields(&[]), ["show", "a1", "1", "Herdr", "Claude Code asks for permission"]);
+        assert_eq!(fields(&["herdr-app / 1"])[5..], ["herdr-app / 1"]);
+        assert_eq!(fields(&["approve Bash: cargo test", "herdr-app / 1", "more"])[5..], ["approve Bash: cargo test", "herdr-app / 1"]);
+        assert!(SCRIPT.contains(&format!("$request.Count, {}", 5 + MAX_LINES)), "notify.ps1 reads another number of lines");
+    }
 
     #[test]
     fn a_tab_or_a_line_break_in_a_field_cannot_split_a_request() {

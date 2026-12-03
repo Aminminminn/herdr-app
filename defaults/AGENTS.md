@@ -161,6 +161,10 @@ the highlighted line shows where it will land.
   `working`, `blocked`, `idle`, or `done` = finished while the user wasn't
   looking (it becomes `idle` once they look). A space's and a tab's
   status is the most urgent of its agents: blocked > done > working > idle.
+  Herdr's alert names what a blocked agent waits for, from its report's
+  `kind` ("Claude Code asks for permission", "has a question", "needs a
+  sign-in"; `error`: "stopped on an error"), and shows its `msg` ("approve
+  Bash: cargo test", one line of 160 characters at most) above the space / tab.
 - **Sub-agents** are terminals an agent started with `hc run`: the core
   records the starter as `parent` (see `terminals()`). Parent addresses use
   the app's machine names, or a bare ID for this computer, when they can be
@@ -344,7 +348,8 @@ Properties any node can have:
   (Herdr's own and every `notify()`), in place of the shipped `toast`; an
   unknown mod logs a warning and falls back to `toast`. It gets the same
   `props()`: `{title, body, level, icon, action, timeout, overlay}` (`timeout`
-  is optional). A mod that hands them to the system instead
+  is optional; an agent alert's `body` can have two lines: the agent's words,
+  then the space / tab). A mod that hands them to the system instead
   (`exec("notify-send", ...)`) closes itself at once
   with `closeOverlay(props().overlay)`. Under WSL, `notify-send` shows nothing:
   see "Under WSL" in the Mods section for a Windows notification. Herdr's own

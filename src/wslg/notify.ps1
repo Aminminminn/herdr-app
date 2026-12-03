@@ -2,7 +2,8 @@
 # $App and $Distro and the Raise function (RAISE_COMMON in src/wsl.rs) before
 # this part. Requests come one per line on standard input, fields split by tabs:
 #   icon <base64 PNG>                                   Herdr's icon for its notifications
-#   show <tag> <silent 0|1> <window title> <title> <body>  shows one, in place of the same tag
+#   show <tag> <silent 0|1> <window title> <title> [<line> [<line>]]
+#                                                       shows one, in place of the same tag
 #   remove <tag>                                        takes one out of the notification center
 # A click on a notification brings Herdr's window to the front, then writes
 # `clicked<TAB><tag><TAB><result>`. A failed request writes `error<TAB><message>`.
@@ -74,10 +75,15 @@ function Show([string[]] $request) {
   $tag = $request[1]
   # Text nodes, not XML text: a title cannot change the notification.
   $xml = [Windows.Data.Xml.Dom.XmlDocument]::new()
-  $xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text/><text/></binding></visual></toast>')
-  $texts = $xml.GetElementsByTagName('text')
-  $texts.Item(0).AppendChild($xml.CreateTextNode($request[4])) > $null
-  $texts.Item(1).AppendChild($xml.CreateTextNode($request[5])) > $null
+  $xml.LoadXml('<toast><visual><binding template="ToastGeneric"/></visual></toast>')
+  $binding = $xml.GetElementsByTagName('binding').Item(0)
+  # The title, then two lines at most: Windows shows three texts.
+  $last = [Math]::Min($request.Count, 7) - 1
+  foreach ($line in $request[4..$last]) {
+    $text = $xml.CreateElement('text')
+    $text.AppendChild($xml.CreateTextNode($line)) > $null
+    $binding.AppendChild($text) > $null
+  }
   if ($request[2] -eq '1') {
     $audio = $xml.CreateElement('audio')
     $audio.SetAttribute('silent', 'true')

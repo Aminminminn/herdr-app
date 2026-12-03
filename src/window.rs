@@ -2665,18 +2665,23 @@ impl AppWindow {
             let (p, c) = (self.model.space_of(&pane)?, self.model.tab_of(&pane)?);
             Some(format!("{} / {}", self.model.space_name(p, &self::home()), Model::tab_name(p, c)))
         });
-        let (title, level) = match alert {
-            model::Alert::Blocked => (format!("{name} needs you"), "error"),
-            model::Alert::Done => (format!("{name} finished"), "info"),
-        };
+        // What the agent waits for, and its own words for it: "approve Bash: cargo test".
+        let report = rec.and_then(|r| r.get("report"));
+        let said = |key: &str| report.and_then(|r| r.get(key)).and_then(Value::as_str);
+        let word = rec.and_then(|r| r.get("status")).and_then(Value::as_str);
+        let title = alert.title(&name, word, said("kind"));
+        let detail = said("msg").and_then(model::alert_detail);
+        let level = if alert == model::Alert::Blocked { "error" } else { "info" };
+        let lines: Vec<&str> = detail.as_deref().into_iter().chain(place.as_deref()).collect();
         // Under WSL, the toast is out of sight while the person is in another
         // Windows app: Windows shows the alert too.
         if !self.window_active {
             let sounds = settings::get().sounds.enabled;
-            crate::wsl::notify::show(addr, &title, place.as_deref().unwrap_or(""), sounds);
+            crate::wsl::notify::show(addr, &title, &lines, sounds);
         }
+        let body = (!lines.is_empty()).then(|| lines.join("\n"));
         let notification = json!({
-            "title": title, "body": place, "level": level,
+            "title": title, "body": body, "level": level,
             "action": { "name": "agent.focus", "args": { "terminal": addr } },
         });
         self.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": notification }), window, cx);

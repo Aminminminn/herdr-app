@@ -60,6 +60,42 @@ pub enum Alert {
     Done,
 }
 
+/// The most characters of an agent's own words that an alert shows: a 7501
+/// `msg` can be 2 KiB (Claude Code sends the command that waits for approval).
+const ALERT_DETAIL_CHARS: usize = 160;
+
+impl Alert {
+    /// The alert's title. A blocked agent's 7501 report says what it waits for
+    /// (`kind`: permission, question or auth), or that it stopped (`error`).
+    pub fn title(self, name: &str, word: Option<&str>, kind: Option<&str>) -> String {
+        match self {
+            Alert::Done => format!("{name} finished"),
+            Alert::Blocked => match (word, kind) {
+                (Some("error"), _) => format!("{name} stopped on an error"),
+                (_, Some("permission")) => format!("{name} asks for permission"),
+                (_, Some("question")) => format!("{name} has a question"),
+                (_, Some("auth")) => format!("{name} needs a sign-in"),
+                _ => format!("{name} needs you"),
+            },
+        }
+    }
+}
+
+/// An agent's own words for an alert (its 7501 `msg`), as one short line.
+/// None when it said nothing.
+pub fn alert_detail(msg: &str) -> Option<String> {
+    let words = msg.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    if words.is_empty() {
+        return None;
+    }
+    if words.chars().nth(ALERT_DETAIL_CHARS).is_none() {
+        return Some(words);
+    }
+    // Room for the ellipsis.
+    let end = words.char_indices().nth(ALERT_DETAIL_CHARS - 1).map_or(words.len(), |(i, _)| i);
+    Some(format!("{}…", words[..end].trim_end()))
+}
+
 /// What core and the user's attention say about one terminal.
 #[derive(Clone, Debug, Default)]
 pub struct Agent {
@@ -747,6 +783,32 @@ mod tests {
         assert_eq!(alert(Some("working"), Some("idle"), true), None);
         assert_eq!(alert(None, Some("idle"), false), None);
         assert_eq!(alert(Some("working"), None, false), None);
+    }
+
+    #[test]
+    fn a_blocked_alert_says_what_the_agent_waits_for() {
+        let title = |word, kind| Alert::Blocked.title("Claude Code", Some(word), kind);
+        assert_eq!(title("blocked", Some("permission")), "Claude Code asks for permission");
+        assert_eq!(title("blocked", Some("question")), "Claude Code has a question");
+        assert_eq!(title("blocked", Some("auth")), "Claude Code needs a sign-in");
+        assert_eq!(title("error", None), "Claude Code stopped on an error");
+        // No kind, or one this build doesn't know: as before.
+        assert_eq!(title("blocked", None), "Claude Code needs you");
+        assert_eq!(title("blocked", Some("payment")), "Claude Code needs you");
+        assert_eq!(Alert::Done.title("Claude Code", Some("done"), None), "Claude Code finished");
+    }
+
+    #[test]
+    fn an_alert_shows_the_agents_words_on_one_short_line() {
+        assert_eq!(alert_detail("approve Bash: cargo test").as_deref(), Some("approve Bash: cargo test"));
+        assert_eq!(alert_detail("  run\tthe\r\ntests \u{1b}[31m ").as_deref(), Some("run the tests [31m"));
+        assert_eq!(alert_detail(" \n\t"), None);
+        let long = "é".repeat(2048);
+        let shown = alert_detail(&long).unwrap();
+        assert_eq!(shown.chars().count(), ALERT_DETAIL_CHARS);
+        assert!(shown.ends_with("é…"), "{shown}");
+        let exact = "a".repeat(ALERT_DETAIL_CHARS);
+        assert_eq!(alert_detail(&exact).as_deref(), Some(exact.as_str()));
     }
 
     #[test]
