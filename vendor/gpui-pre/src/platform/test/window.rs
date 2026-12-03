@@ -40,6 +40,8 @@ pub(crate) struct TestWindowState {
     input_callback: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     visibility: WindowVisibility,
+    /// HERDR: `set_hidden_hint`, which hides the window as the Wayland window does.
+    hidden_hint: bool,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
@@ -116,6 +118,7 @@ impl TestWindow {
             input_callback: None,
             active_status_change_callback: None,
             visibility: WindowVisibility::Visible,
+            hidden_hint: false,
             visibility_callback: None,
             hover_status_change_callback: None,
             resize_callback: None,
@@ -498,7 +501,16 @@ impl PlatformWindow for TestWindow {
     }
 
     fn visibility(&self) -> WindowVisibility {
-        self.0.lock().visibility
+        let state = self.0.lock();
+        if state.hidden_hint {
+            WindowVisibility::Hidden
+        } else {
+            state.visibility
+        }
+    }
+
+    fn set_hidden_hint(&self, hidden: bool) {
+        self.0.lock().hidden_hint = hidden;
     }
 
     fn is_hovered(&self) -> bool {

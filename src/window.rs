@@ -375,6 +375,18 @@ fn out_of_memory(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Under WSL: passes the window watch's states to the window (`wsl::hidden`). It
+/// updates the window, not the app view: `set_hidden_hint` calls the visibility
+/// observers, and the app view is one of them.
+async fn follow_window_watch(states: async_channel::Receiver<bool>, cx: &mut AsyncWindowContext) {
+    while let Ok(hidden) = states.recv().await {
+        tracing::info!("windows {} the window", if hidden { "hides" } else { "shows" });
+        if cx.update(|window, cx| window.set_hidden_hint(hidden, cx)).is_err() {
+            break;
+        }
+    }
+}
+
 struct Copy {
     inst: Instance,
     /// Its number for commands (`mods::prepare_load`); 0 if it never loaded.
@@ -722,14 +734,7 @@ impl AppWindow {
             if window.is_window_active() {
                 crate::wsl::hidden::track();
             }
-            w._tasks.push(cx.spawn_in(window, async move |this, cx| {
-                while let Ok(hidden) = states.recv().await {
-                    tracing::info!("windows {} the window", if hidden { "hides" } else { "shows" });
-                    if this.update_in(cx, |_, window, cx| window.set_hidden_hint(hidden, cx)).is_err() {
-                        break;
-                    }
-                }
-            }));
+            w._tasks.push(cx.spawn_in(window, async move |_, cx| follow_window_watch(states, cx).await));
         }
         let closing = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -8855,8 +8860,9 @@ export default class Probe extends View {
         }
     }
 
-    /// Mods see window().visible follow the platform from a timer, which is
-    /// all a hidden window runs: it draws no frame to publish it in.
+    /// Mods see window().visible follow the platform and the WSL window watch
+    /// from a timer, which is all a hidden window runs: it draws no frame to
+    /// publish it in.
     #[test]
     fn mods_see_the_window_hide_and_show_without_a_frame() {
         in_own_process("visible_window");
@@ -8884,7 +8890,7 @@ export default class Probe extends View {
         let layout = json!({ "id": "root", "type": "row", "children": [
             { "id": "probe", "type": "block", "content": { "mod": "visible-probe" } }
         ] });
-        let (_view, cx) = open_window(cx, "visible-probe", probe, layout);
+        let (view, cx) = open_window(cx, "visible-probe", probe, layout);
         let seen = |cx: &mut gpui::VisualTestContext| {
             cx.executor().advance_clock(std::time::Duration::from_millis(300));
             cx.run_until_parked();
@@ -8896,6 +8902,18 @@ export default class Probe extends View {
             assert_eq!(seen(cx), Some(json!(false)), "hidden");
             cx.simulate_visibility_change(Visible);
             assert_eq!(seen(cx), Some(json!(true)), "shown again");
+        }
+        // Under WSL, the window watch hides the window from a task of the app view,
+        // as `AppWindow::new` starts it.
+        let (states, watched) = async_channel::unbounded();
+        view.update_in(cx, |this, window, cx| {
+            this._tasks.push(cx.spawn_in(window, async move |_, cx| super::follow_window_watch(watched, cx).await));
+        });
+        for _ in 0..2 {
+            states.send_blocking(true).unwrap();
+            assert_eq!(seen(cx), Some(json!(false)), "hidden by the window watch");
+            states.send_blocking(false).unwrap();
+            assert_eq!(seen(cx), Some(json!(true)), "shown by the window watch");
         }
     }
 
