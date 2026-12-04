@@ -34,8 +34,19 @@ public static class HerdrWindows {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, StringBuilder name, int size);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
-  // WSLg shows a Linux window as a RAIL_WINDOW of msrdc.exe, titled "<title> (<distribution>)".
-  public static IntPtr Find(int[] processes, string exact, string prefix) {
+  // WSLg titles a Linux window "<title> (<distribution>)", or "<title>" when its
+  // WESTON_RDP_APPEND_DISTRONAME_TITLE setting is off. It puts "[WARN:COPY MODE] "
+  // in front while it copies the window's frames instead of sharing their memory.
+  public static int Rank(string shown, string title, string distro) {
+    const string copyMode = "[WARN:COPY MODE] ";
+    if (shown.StartsWith(copyMode, StringComparison.Ordinal)) shown = shown.Substring(copyMode.Length);
+    if (shown == title + " (" + distro + ")") return 2;
+    return shown == title || shown.StartsWith(title + " (", StringComparison.Ordinal) ? 1 : 0;
+  }
+
+  // WSLg shows a Linux window as a RAIL_WINDOW of msrdc.exe: the one with this
+  // distribution's name, else another with the title.
+  public static IntPtr Find(int[] processes, string title, string distro) {
     IntPtr found = IntPtr.Zero, near = IntPtr.Zero;
     EnumWindows(delegate (IntPtr window, IntPtr data) {
       uint process; GetWindowThreadProcessId(window, out process);
@@ -43,9 +54,9 @@ public static class HerdrWindows {
       var name = new StringBuilder(64); GetClassName(window, name, 64);
       if (name.ToString() != "RAIL_WINDOW") return true;
       var text = new StringBuilder(512); GetWindowText(window, text, 512);
-      var title = text.ToString();
-      if (title == exact) { found = window; return false; }
-      if (near == IntPtr.Zero && title.StartsWith(prefix, StringComparison.Ordinal)) near = window;
+      var rank = Rank(text.ToString(), title, distro);
+      if (rank == 2) { found = window; return false; }
+      if (near == IntPtr.Zero && rank == 1) near = window;
       return true;
     }, IntPtr.Zero);
     return found != IntPtr.Zero ? found : near;
@@ -102,7 +113,7 @@ function Remove([string] $tag) {
 }
 function RaiseHerdr([string] $title) {
   $processes = [int[]] @(Get-Process -Name msrdc | ForEach-Object { $_.Id })
-  $window = [HerdrWindows]::Find($processes, "$title ($Distro)", "$title (")
+  $window = [HerdrWindows]::Find($processes, $title, $Distro)
   if ($window -eq [IntPtr]::Zero) { return 'no Herdr window' }
   "Herdr: $(Raise $window)"
 }

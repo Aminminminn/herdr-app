@@ -40,6 +40,16 @@ public static class HerdrSight {
   static IntPtr lastFront;
   static bool lockAppInFront;
 
+  // WSLg titles a Linux window "<title> (<distribution>)", or "<title>" when its
+  // WESTON_RDP_APPEND_DISTRONAME_TITLE setting is off. It puts "[WARN:COPY MODE] "
+  // in front while it copies the window's frames instead of sharing their memory.
+  public static int Rank(string shown, string title, string distro) {
+    const string copyMode = "[WARN:COPY MODE] ";
+    if (shown.StartsWith(copyMode, StringComparison.Ordinal)) shown = shown.Substring(copyMode.Length);
+    if (shown == title + " (" + distro + ")") return 2;
+    return shown == title || shown.StartsWith(title + " (", StringComparison.Ordinal) ? 1 : 0;
+  }
+
   // WSLg shows a Linux window as a RAIL_WINDOW of msrdc.exe.
   public static IntPtr Track(string title) {
     var window = GetForegroundWindow();
@@ -47,7 +57,8 @@ public static class HerdrSight {
     var name = new StringBuilder(64); GetClassName(window, name, 64);
     if (name.ToString() != "RAIL_WINDOW") return IntPtr.Zero;
     var text = new StringBuilder(512); GetWindowText(window, text, 512);
-    if (!text.ToString().StartsWith(title + " (", StringComparison.Ordinal)) return IntPtr.Zero;
+    // Herdr's title, under any distribution's name.
+    if (Rank(text.ToString(), title, "") == 0) return IntPtr.Zero;
     if (ProcessName(window) != "msrdc") return IntPtr.Zero;
     lockTestWorks = InputDesktopOpens();
     return window;

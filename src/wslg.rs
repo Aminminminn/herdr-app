@@ -913,4 +913,19 @@ mod tests {
         let lines: Vec<_> = super::tab_values("Consolas (TrueType)\tconsola.ttf\r\nbroken line\r\nX (TrueType)\tC:\\Users\\José\\x.ttf\r\n").collect();
         assert_eq!(lines, [("Consolas (TrueType)", "consola.ttf"), ("X (TrueType)", "C:\\Users\\José\\x.ttf")]);
     }
+
+    /// The window watch and the notifications find Herdr's window by the same
+    /// title rule, `Rank` in both helpers. It knows the mark that WSLg puts in
+    /// front of every title in copy mode (Weston's rdprail.c).
+    #[test]
+    fn both_helpers_read_window_titles_alike() {
+        let rank = |script: &'static str| {
+            let start = script.find("  // WSLg titles a Linux window").expect("the helper has the title rule");
+            let end = start + script[start..].find("\n  }\n").expect("the title rule ends");
+            &script[start..end]
+        };
+        let rule = rank(include_str!("wslg/hidden.ps1"));
+        assert_eq!(rule, rank(include_str!("wslg/notify.ps1")), "the helpers read window titles differently");
+        assert!(rule.contains("\"[WARN:COPY MODE] \""), "the title rule does not know WSLg's copy-mode mark");
+    }
 }
