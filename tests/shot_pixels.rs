@@ -52,6 +52,31 @@ impl Render for Scene {
                     .size(px(4.))
                     .bg(rgb(0xf08020)),
             )
+            // Rounded and bordered. Away from its corners and border, the renderer
+            // colors pixels without reading the quad's instance data: they must
+            // match the pixels between that area and the border.
+            .child(
+                div()
+                    .absolute()
+                    .left(px(24.))
+                    .top(px(24.))
+                    .size(px(24.))
+                    .rounded(px(6.))
+                    .border_2()
+                    .border_color(rgb(0x800000))
+                    .bg(rgb(0xc0c0c0)),
+            )
+            // A frame: a border around a transparent inside.
+            .child(
+                div()
+                    .absolute()
+                    .left(px(52.))
+                    .top(px(24.))
+                    .w(px(24.))
+                    .h(px(20.))
+                    .border_2()
+                    .border_color(rgb(0xffffff)),
+            )
             .child(
                 canvas(
                     |_, _, _| {},
@@ -68,6 +93,21 @@ impl Render for Scene {
                                     window,
                                 );
                             }
+                        }
+                        // Paths far apart, one partly outside the window: each must land
+                        // where it was painted, whatever area the renderer rasterizes them in.
+                        for (x0, y0, x1, y1, color) in [
+                            (4., 28., 14., 38., 0xffff00),
+                            (84., 40., 96., 50., 0xff00ff),
+                            (-6., 44., 2., 60., 0x00ffff),
+                        ] {
+                            let mut path = PathBuilder::fill();
+                            path.move_to(point(px(x0), px(y0)));
+                            path.line_to(point(px(x1), px(y0)));
+                            path.line_to(point(px(x1), px(y1)));
+                            path.line_to(point(px(x0), px(y1)));
+                            path.close();
+                            window.paint_path(path.build().unwrap(), rgb(color));
                         }
                     },
                 )
@@ -97,6 +137,21 @@ fn check(window: &mut Window, cx: &mut App) {
         (66., 6., [128, 128, 128, 255]),
         (10., 10., [240, 128, 32, 255]),
         (100., 40., [0x12, 0x34, 0x56, 255]),
+        (9., 33., [255, 255, 0, 255]),
+        (90., 45., [255, 0, 255, 255]),
+        (0.5, 50., [0, 255, 255, 255]),
+        (50., 33., [0x12, 0x34, 0x56, 255]),
+        (16., 33., [0x12, 0x34, 0x56, 255]),
+        (90., 38., [0x12, 0x34, 0x56, 255]),
+        (36., 36., [0xc0, 0xc0, 0xc0, 255]),
+        (36., 28., [0xc0, 0xc0, 0xc0, 255]),
+        (28., 44., [0xc0, 0xc0, 0xc0, 255]),
+        (36., 25., [0x80, 0, 0, 255]),
+        (47., 36., [0x80, 0, 0, 255]),
+        (24.5, 24.5, [0x12, 0x34, 0x56, 255]),
+        (64., 34., [0x12, 0x34, 0x56, 255]),
+        (64., 25., [255, 255, 255, 255]),
+        (53., 34., [255, 255, 255, 255]),
     ] {
         assert_eq!(
             image.get_pixel((x * scale) as u32, (y * scale) as u32).0,
