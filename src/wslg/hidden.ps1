@@ -1,4 +1,4 @@
-# Whether Windows hides Herdr's window under WSL (src/wsl/hidden.rs). Requests
+# Whether Windows hides Herdr's window under WSL (src/wslg/hidden.rs). Requests
 # come one per line on standard input, fields split by tabs:
 #   track <title>   Herdr's window became active: Windows' foreground window is
 #                   Herdr's when WSLg shows it, titled "<title> (<distribution>)"

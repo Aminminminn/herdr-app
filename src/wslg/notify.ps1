@@ -1,5 +1,5 @@
-# Herdr's Windows notifications under WSL (src/wsl/notify.rs). The app puts
-# $App and $Distro and the Raise function (RAISE_COMMON in src/wsl.rs) before
+# Herdr's Windows notifications under WSL (src/wslg/notify.rs). The app puts
+# $App and $Distro and the Raise function (RAISE_COMMON in src/wslg.rs) before
 # this part. Requests come one per line on standard input, fields split by tabs:
 #   icon <base64 PNG>                                   Herdr's icon for its notifications
 #   show <tag> <silent 0|1> <window title> <title> [<line> [<line>]]
