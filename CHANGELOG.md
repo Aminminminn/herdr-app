@@ -1,5 +1,22 @@
 # Herdr changelog
 
+## [Unreleased]
+
+### Added
+- Open links in the Windows browser, and files and folders in Windows, in front of Herdr, under WSL.
+- Open Windows paths such as `C:\Users\...` in terminal output with Ctrl+click under WSL.
+- Follow the Windows light or dark theme with the "system" appearance under WSL.
+
+### Changed
+- Draw on the Windows GPU under WSL, with nothing to set.
+- Paste the clipboard text with Ctrl+V under WSL, as in Windows Terminal.
+- Start about 0.8 s faster under WSL.
+- Draw terminal output and windows without focus up to the display rate, about twice as often as before.
+
+### Fixed
+- Fix drawing on the CPU instead of the GPU when the GPU offers only OpenGL ES 3.0.
+- Fix agents in Herdr losing their transcripts when Claude Code started Herdr.
+
 ## [0.1.20] - 2026-12-03
 
 ### Fixed
