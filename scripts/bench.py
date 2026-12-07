@@ -100,6 +100,82 @@ while True:
 """
 
 
+# An agent's transcript, as the scroll scenarios show it: prose with bold and
+# colored words, diffs with backgrounds to the right edge, a box now and then.
+TRANSCRIPT = r"""
+import shutil
+words = "the agent read the diff ran the tests and wrote a careful patch for the failing scroll test".split()
+def transcript(cols):
+    lines = []
+    for i in range(300):
+        lines.append(f"\033[1m⏺\033[0m Update(\033[1msrc/terminal.rs\033[0m)")
+        lines.append(f"  ⎿  Updated \033[1msrc/terminal.rs\033[0m with {i % 9 + 1} additions and {i % 4} removals")
+        for j in range(6):
+            text = f"{2000 + i * 6 + j:6} {'-+ '[j % 3]} " + " ".join(words[(i + j + k) % len(words)] for k in range(10))
+            text = text[:cols - 1].ljust(cols - 1)
+            color = ("\033[48;2;61;1;0m\033[38;2;255;220;220m", "\033[48;2;2;40;0m\033[38;2;220;255;220m", "\033[38;5;245m")[j % 3]
+            lines.append(f"{color}{text}\033[0m")
+        lines.append("")
+        prose = " ".join(words[(i + k) % len(words)] for k in range(40))
+        lines.append(f"\033[1m⏺\033[0m The \033[1mscroll\033[0m test fails because \033[38;5;153m`paint_grid`\033[0m {prose}"[:cols + 40])
+        if i % 10 == 0:
+            lines.append("\033[38;5;174m╭" + "─" * (cols - 3) + "╮\033[0m")
+            lines.append("\033[38;5;174m│\033[0m > " + "write the fix".ljust(cols - 6) + "\033[38;5;174m│\033[0m")
+            lines.append("\033[38;5;174m╰" + "─" * (cols - 3) + "╯\033[0m")
+        lines.append("")
+    return lines
+"""
+
+# The transcript printed once into the history, then nothing: Herdr's own
+# scrolling moves through it.
+HISTORY = TRANSCRIPT + r"""
+import sys, time
+sys.stdout.write("\r\n".join(transcript(shutil.get_terminal_size().columns)) + "\r\n")
+sys.stdout.flush()
+while True:
+    time.sleep(60)
+"""
+
+# A program that scrolls its own full-screen view, as an agent does when the
+# wheel reaches it: the whole screen redrawn three lines on, 60 times a second.
+APP_SCROLL = TRANSCRIPT + r"""
+import sys, time
+w = sys.stdout.write
+w("\033[?1049h\033[?25l")
+top, step, made = 0, 3, {}
+while True:
+    cols, rows = shutil.get_terminal_size()
+    lines = made.get(cols) or made.setdefault(cols, transcript(cols))
+    if not 0 <= top + step <= len(lines) - rows:
+        step = -step
+    top += step
+    screen = "\r\n".join(line + "\033[K" for line in lines[top:top + rows])
+    w(f"\033[?2026h\033[H{screen}\033[?2026l")
+    sys.stdout.flush()
+    time.sleep(1 / 60)
+"""
+
+
+def control(cmd):
+    """One request on the window's socket, without starting `herdr-app do`."""
+    import socket
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(f"{HOME}/herdr-app.sock")
+        s.sendall((json.dumps(cmd) + "\n").encode())
+        return s.makefile().readline()
+
+
+def wheel(stop, lines=3, per_second=60):
+    """Scrolls the focused terminal's history up and back, as a wheel would."""
+    step, moved = -lines, 0
+    while not stop.is_set():
+        control({"do": "terminal.scroll", "args": {"lines": step}})
+        moved += step
+        if abs(moved) >= 600:
+            step = -step
+        time.sleep(1 / per_second)
+
+
 def env():
     e = dict(os.environ)
     e.update(EXTRA_ENV)
@@ -365,10 +441,12 @@ def main():
     ap.add_argument("--seconds", type=int, default=20)
     ap.add_argument("--sample", action="store_true")
     ap.add_argument("--zoom", type=float, default=1.0)
-    ap.add_argument("--set", choices=["all", "spinners", "titles", "fast"], default="all",
+    ap.add_argument("--maximized", action="store_true", help="open the window maximized (presents grow with the window)")
+    ap.add_argument("--set", choices=["all", "spinners", "titles", "fast", "scroll"], default="all",
                     help="spinners: many spaces of idle agents, one agent working on screen; "
                     "titles: eight agents whose titles spin after a prefix; "
-                    "fast: one terminal whose screen changes about 120 times a second")
+                    "fast: one terminal whose screen changes about 120 times a second; "
+                    "scroll: a transcript scrolled in Herdr's history, then by the program itself")
     ap.add_argument("--only", help="measure only this scenario, e.g. spinners+stream")
     ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
                     help="set an environment variable for the app, e.g. GALLIUM_DRIVER=d3d12")
@@ -400,6 +478,9 @@ def main():
         json.dump({"frame.welcomed": True, "layout": "main"}, f)
     with open(f"{HOME}/settings.json", "w") as f:
         json.dump({"zoom": a.zoom}, f)
+    if a.maximized:
+        with open(f"{HOME}/window.json", "w") as f:
+            json.dump({"state": "maximized", "bounds": [0, 0, 1280, 820]}, f)
     with open(f"{ROOT}/agent.py", "w") as f:
         f.write(AGENT)
     with open(f"{ROOT}/reports.py", "w") as f:
@@ -454,6 +535,26 @@ def main():
         if a.set == "fast":
             do(bin, "space.new", {"name": "bench", "folder": ROOT, "argv": fast})
             rows.append(measure("fast-output", app.pid, a.seconds, a.sample))
+            return
+        if a.set == "scroll":
+            import threading
+            for name, source in (("history.py", HISTORY), ("app_scroll.py", APP_SCROLL)):
+                with open(f"{ROOT}/{name}", "w") as f:
+                    f.write(source)
+            do(bin, "space.new", {"name": "bench", "folder": ROOT, "argv": [sys.executable, "-u", f"{ROOT}/history.py"]})
+            stop = threading.Event()
+            scroller = threading.Thread(target=wheel, args=(stop,), daemon=True)
+            scroller.start()
+            try:
+                rows.append(measure("history-scroll", app.pid, a.seconds, a.sample))
+            finally:
+                stop.set()
+                scroller.join()
+            # With GPUI_FRAME_STATS, the log times how fast the CPU reads a frame back.
+            for i in range(5):
+                control({"shot": f"{ROOT}/shot{i}.png"})
+            do(bin, "tab.new", {"name": "app-scroll", "argv": [sys.executable, "-u", f"{ROOT}/app_scroll.py"]})
+            rows.append(measure("app-scroll", app.pid, a.seconds, a.sample))
             return
         if a.set == "titles":
             do(bin, "space.new", {"name": "bench", "folder": ROOT, "argv": reports("prefixed")})
