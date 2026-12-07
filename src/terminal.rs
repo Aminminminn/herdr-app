@@ -4267,12 +4267,13 @@ mod tests {
             cx.observe(&terminal, move |_, _| notified.set(notified.get() + 1))
         });
         let (_, cx) = cx.add_window_view(|_, _| gpui::Empty);
-        let key = |key: &str| KeyDownEvent { keystroke: Keystroke::parse(key).unwrap(), is_held: false, prefer_character_input: false };
-        let wheel = |lines: f32| ScrollWheelEvent {
+        let key = |key: &'static str| KeyDownEvent { keystroke: Keystroke::parse(key).unwrap(), is_held: false, prefer_character_input: false };
+        let wheel = |lines: f32| ScrollEvent {
             position: point(px(1.0), px(1.0)),
             delta: ScrollDelta::Lines(point(0.0, lines)),
             modifiers: Modifiers::default(),
             touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
         };
         let redraws = |cx: &mut VisualTestContext, f: &dyn Fn(&mut super::TerminalView, &mut Window, &mut Context<super::TerminalView>)| {
             let before = notified.get();

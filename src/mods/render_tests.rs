@@ -1912,7 +1912,7 @@ fn spinner_steps_ride_on_frames_that_already_paint_them(cx: &mut TestAppContext)
     struct Spinning;
     impl Render for Spinning {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            canvas(|_, _, _| {}, |_, _, window, cx| gpui_shell::wake_spins_after(Duration::from_millis(100), window, cx)).size_full()
+            canvas(|_, _, _| {}, |_, _, window, cx| herdr_shell::wake_spins_after(Duration::from_millis(100), window, cx)).size_full()
         }
     }
 

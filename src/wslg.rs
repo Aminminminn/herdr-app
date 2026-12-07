@@ -558,7 +558,7 @@ pub fn preload_gpu_libraries() {
 /// 900 ms turn of the shipped spinners in 5 even steps.
 pub fn pace_spinners() {
     if is_wsl() {
-        gpui_shell::set_spin_step(Duration::from_millis(180));
+        herdr_shell::set_spin_step(Duration::from_millis(180));
     }
 }
 
