@@ -10,9 +10,71 @@ use syntect::{
     util::LinesWithEndings,
 };
 
+mod kotlin;
+
 /// Loading the default syntax definitions deserializes a few megabytes, so share
 /// one set across every highlighter instance.
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+
+/// HERDR: the highlighter for an editor's `language` (a name or a file
+/// extension), or none for plain text.
+pub(crate) fn highlighter(language: &str) -> Option<Box<dyn InputHighlighter>> {
+    if matches!(language.to_ascii_lowercase().as_str(), "kotlin" | "kt" | "kts") {
+        return Some(Box::new(KotlinHighlighter {
+            language: language.to_owned().into(),
+            highlights: Vec::new(),
+            fold_ranges: Vec::new(),
+        }));
+    }
+    SyntectHighlighter::new(language).map(|highlighter| Box::new(highlighter) as Box<dyn InputHighlighter>)
+}
+
+/// HERDR: Kotlin, which syntect's bundled grammars do not have.
+struct KotlinHighlighter {
+    language: SharedString,
+    /// Non-overlapping highlights, ordered by start offset.
+    highlights: Vec<(Range<usize>, &'static str)>,
+    fold_ranges: Vec<FoldRange>,
+}
+
+impl InputHighlighter for KotlinHighlighter {
+    fn language(&self) -> SharedString {
+        self.language.clone()
+    }
+
+    fn update(
+        &mut self,
+        _edit: Option<InputEdit>,
+        text: &Rope,
+        folding: bool,
+        _window: &mut Window,
+        _cx: &mut Context<EditorState>,
+    ) {
+        let text = text.to_string();
+        self.highlights = kotlin::highlights(&text);
+        self.fold_ranges = if folding {
+            brace_fold_ranges(&text)
+        } else {
+            Vec::new()
+        };
+    }
+
+    fn styles(
+        &self,
+        range: &Range<usize>,
+        resolver: &dyn HighlightStyleResolver,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        resolve_styles(&self.highlights, range, resolver)
+    }
+
+    fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
+        self.fold_ranges.clone()
+    }
+
+    fn fold_ranges_for_edit(&self, _: Range<usize>, _: &Rope) -> Vec<FoldRange> {
+        self.fold_ranges.clone()
+    }
+}
 
 /// A small, WASM-compatible example adapter for Base's parser-independent
 /// highlighting API. Syntect identifies scopes; the application-owned resolver
@@ -165,6 +227,22 @@ fn semantic_name(scope: Scope, markdown: bool) -> Option<&'static str> {
     let scope = scope.build_string();
     // Other grammars, including reStructuredText, use the same markup prefixes.
     if markdown && let Some(name) = markup_name(&scope) {
+        return Some(name);
+    }
+    // HERDR: what grammars name more finely than the list below. The marks of a
+    // comment, a string or a number (`//`, quotes, `0x`) take its color, and
+    // Java's class names, constants and annotations get one.
+    const REFINED: &[(&str, &str)] = &[
+        ("punctuation.definition.comment", "comment"),
+        ("punctuation.definition.string", "string"),
+        ("punctuation.definition.numeric", "number"),
+        ("punctuation.definition.annotation", "keyword"),
+        ("variable.annotation", "keyword"),
+        ("entity.other.inherited-class", "type"),
+        ("support.class", "type"),
+        ("entity.name.constant", "constant"),
+    ];
+    if let Some((_, name)) = REFINED.iter().find(|(prefix, _)| scope.starts_with(prefix)) {
         return Some(name);
     }
     let name = if scope.starts_with("comment") {
@@ -378,6 +456,135 @@ mod tests {
             assert!(names.contains(&expected), "{expected:?} not in {names:?}");
         }
         assert!(!names.iter().any(|(text, _)| text.contains("item with")));
+    }
+
+    const JAVA: &str = "package a.b;\n\n@Override\npublic final class Foo extends Bar {\n    static final int MAX_SIZE = 0x1F;\n    // note\n    public String name(int count) {\n        helper.call(count);\n        return \"x\\n\" + null + true;\n    }\n}\n";
+
+    fn assert_names(names: &[(&str, &'static str)], expected: &[(&str, &'static str)]) {
+        for expected in expected {
+            assert!(names.contains(expected), "{expected:?} not in {names:?}");
+        }
+    }
+
+    #[test]
+    fn java_marks_class_names_constants_and_annotations_have_colors() {
+        let names = highlight_names("java", JAVA);
+        assert_names(
+            &names,
+            &[
+                ("//", "comment"),
+                ("note", "comment"),
+                ("\"", "string"),
+                ("x", "string"),
+                ("\\n", "string.escape"),
+                ("0x", "number"),
+                ("1F", "number"),
+                ("@", "keyword"),
+                ("Override", "keyword"),
+                ("public", "keyword"),
+                ("int", "keyword"),
+                ("Foo", "type"),
+                ("Bar", "type"),
+                ("String", "type"),
+                ("MAX_SIZE", "constant"),
+                ("name", "function"),
+                ("call", "variable"),
+                ("null", "constant"),
+                ("true", "constant"),
+            ],
+        );
+    }
+
+    const KOTLIN: &str = r#"package a.b
+
+import kotlin.math.PI
+
+/** Docs /* nested */ still docs */
+@file:JvmName("Util")
+data class User(val name: String, private var age: Int = 0x1F) : Base() {
+    override fun toString() = "User($name, ${age + 1}) \u00e9"
+    fun <T> List<T>.second(): T? = this.getOrNull(1)
+    val data = listOf(1..10, 2.5e3, 1_000L)
+    val raw = """a "quoted" $data"""
+    var open = value in range
+        private set
+    companion object { const val MAX_SIZE = 'c' }
+    val café = `when`
+}
+"#;
+
+    #[test]
+    fn kotlin_has_the_colors_java_has() {
+        for language in ["kotlin", "kt", "kts", "KT"] {
+            assert!(highlighter(language).is_some(), "{language}");
+        }
+        let names: Vec<_> = kotlin::highlights(KOTLIN)
+            .into_iter()
+            .map(|(range, name)| (KOTLIN[range].trim(), name))
+            .filter(|(text, _)| !text.is_empty())
+            .collect();
+        assert_names(
+            &names,
+            &[
+                ("package", "keyword"),
+                ("import", "keyword"),
+                ("/** Docs /* nested */ still docs */", "comment"),
+                ("@file:JvmName", "keyword"),
+                ("\"Util\"", "string"),
+                ("data", "keyword"),
+                ("class", "keyword"),
+                ("User", "type"),
+                ("String", "type"),
+                ("private", "keyword"),
+                ("0x1F", "number"),
+                ("Base", "type"),
+                ("override", "keyword"),
+                ("toString", "function"),
+                ("\"User(", "string"),
+                ("$", "string.escape"),
+                ("${", "string.escape"),
+                ("+", "operator"),
+                ("1", "number"),
+                ("}", "string.escape"),
+                ("\\u00e9", "string.escape"),
+                ("List", "type"),
+                ("T", "type"),
+                ("second", "function"),
+                ("this", "keyword"),
+                ("10", "number"),
+                ("2.5e3", "number"),
+                ("1_000L", "number"),
+                ("\"\"\"a \"quoted\"", "string"),
+                ("\"\"\"", "string"),
+                ("set", "keyword"),
+                ("companion", "keyword"),
+                ("const", "keyword"),
+                ("MAX_SIZE", "constant"),
+                ("'c'", "string"),
+            ],
+        );
+        // Names that are also modifiers or keywords stay plain where they are names.
+        for plain in ["name", "age", "getOrNull", "listOf", "open", "value", "café", "when"] {
+            assert!(!names.iter().any(|(text, _)| *text == plain), "{plain} in {names:?}");
+        }
+        // `data class` is a keyword, `val data` a name.
+        assert_eq!(names.iter().filter(|name| **name == ("data", "keyword")).count(), 1, "{names:?}");
+        assert!(!names.contains(&("..", "number")), "{names:?}");
+    }
+
+    #[test]
+    fn kotlin_highlights_any_unfinished_text_in_order() {
+        // While a file is typed, every prefix is a document of its own.
+        let text = format!("{KOTLIN}\"open ${{ \"\"\"raw $ /* open '\\");
+        for end in (0..=text.len()).filter(|end| text.is_char_boundary(*end)) {
+            let highlights = kotlin::highlights(&text[..end]);
+            let mut last = 0;
+            for (range, _) in highlights {
+                assert!(last <= range.start && range.start < range.end && range.end <= end, "{end}");
+                assert!(text.is_char_boundary(range.start) && text.is_char_boundary(range.end), "{end}");
+                last = range.end;
+            }
+        }
     }
 
     #[test]

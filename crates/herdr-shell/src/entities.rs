@@ -92,6 +92,8 @@ enum Record {
         // HERDR: presentation overrides stay with the retained script editor.
         font_family: Option<String>,
         font_size: Option<f32>,
+        // HERDR: the Ctrl+F find bar drawn over the editor.
+        search_bar: Entity<crate::editor_search::EditorSearchBar>,
         application: Option<Rc<ApplicationGeneration>>,
         subscriptions: Vec<Subscription>,
     },
@@ -484,21 +486,17 @@ impl EntityStore {
                 .tab_size(tab);
             state.set_readonly(options.readonly, cx);
             state.set_editor_style(style);
-            state.set_highlighter_factory(
-                Rc::new(|language| {
-                    crate::syntax::SyntectHighlighter::new(language).map(|highlighter| {
-                        Box::new(highlighter) as Box<dyn gpui_base::input::InputHighlighter>
-                    })
-                }),
-                cx,
-            );
+            state.set_highlighter_factory(Rc::new(crate::syntax::highlighter), cx);
             state
         });
         state.update(cx, |state, cx| state.set_value(options.value, window, cx));
+        let search_bar =
+            cx.new(|cx| crate::editor_search::EditorSearchBar::new(state.clone(), window, cx));
         self.push(Record::Editor {
             state,
             font_family: options.font_family,
             font_size: options.font_size,
+            search_bar,
             application,
             subscriptions: Vec::new(),
         })
@@ -508,6 +506,17 @@ impl EntityStore {
     pub fn editor(&self, handle: EntityHandle) -> Option<Entity<EditorState>> {
         match self.record(handle) {
             Some(Record::Editor { state, .. }) => Some(state.clone()),
+            _ => None,
+        }
+    }
+
+    // HERDR: the find bar that belongs to an editor handle.
+    pub(crate) fn editor_search_bar(
+        &self,
+        handle: EntityHandle,
+    ) -> Option<Entity<crate::editor_search::EditorSearchBar>> {
+        match self.record(handle) {
+            Some(Record::Editor { search_bar, .. }) => Some(search_bar.clone()),
             _ => None,
         }
     }

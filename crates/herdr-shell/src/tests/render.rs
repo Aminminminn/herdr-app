@@ -5807,6 +5807,90 @@ export default class Code extends View {
     });
 }
 
+// HERDR: Ctrl+F opens the find bar of a read-only editor: typing finds, Enter
+// steps through the matches, Escape closes the bar and selects the match.
+#[gpui::test]
+fn ctrl_f_finds_in_a_read_only_editor(cx: &mut TestAppContext) {
+    cx.update(|cx| crate::init(cx));
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    cx.update(|cx| runtime.set_global(cx));
+    let source = r#"
+import { View } from "gpui-kit";
+import { Editor, EditorState } from "gpui-base";
+export default class Code extends View {
+  init() {
+    this.code = EditorState.new({language: "java", value: "", readonly: true});
+    this.code.set_value("Foo a = new Foo();\nfoo();\nbar();");
+  }
+  render(cx) { return Editor.new(this.code).h(240); }
+}
+"#;
+    let view_type = runtime.load_source("find-code", source).expect("load");
+    let runtime_for_view = runtime.clone();
+    let (_root, context) = cx.add_window_view(move |window, cx| {
+        let object = runtime_for_view
+            .instantiate(&view_type, window, cx)
+            .expect("instantiate");
+        let view = cx.new(|_| ScriptView::new(runtime_for_view, object));
+        crate::root::ShellRoot::new(view.into(), window, cx)
+    });
+    let redraw = |context: &mut VisualTestContext| {
+        context.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    redraw(context);
+    let editor = runtime.entities().first_editor().expect("editor");
+    context.update(|window, cx| editor.update(cx, |state, cx| state.focus(window, cx)));
+    redraw(context);
+    let find = if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" };
+    context.simulate_keystrokes(find);
+    redraw(context);
+    context.update(|_, cx| assert!(editor.read(cx).search_session().open));
+
+    // The keys go to the find field, not to the editor.
+    context.simulate_keystrokes("f o o");
+    redraw(context);
+    let current = |context: &mut VisualTestContext| {
+        context.update(|_, cx| {
+            let session = editor.read(cx).search_session();
+            (session.query.clone(), session.matcher.len(), session.matcher.current())
+        })
+    };
+    assert_eq!(current(context), ("foo".into(), 3, Some(0)));
+    context.simulate_keystrokes("enter");
+    assert_eq!(current(context).2, Some(1));
+    context.simulate_keystrokes("enter enter");
+    assert_eq!(current(context).2, Some(0), "the last match wraps to the first");
+    context.simulate_keystrokes("shift-enter");
+    assert_eq!(current(context).2, Some(2));
+
+    context.simulate_keystrokes("escape");
+    redraw(context);
+    context.update(|window, cx| {
+        let state = editor.read(cx);
+        assert!(!state.search_session().open);
+        assert!(!state.search_session().is_active());
+        assert_eq!(state.selected_range(), 19..22, "the current match is selected");
+        assert!(
+            gpui::Focusable::focus_handle(state, cx).is_focused(window),
+            "the editor has the keyboard back"
+        );
+        assert_eq!(state.value().as_ref(), "Foo a = new Foo();\nfoo();\nbar();");
+    });
+
+    // Ctrl+F again starts from the selection.
+    context.simulate_keystrokes(find);
+    redraw(context);
+    context.simulate_keystrokes("x");
+    assert_eq!(current(context).0, "x", "the field selects its query to type over it");
+    context.update(|_, cx| assert_eq!(editor.read(cx).search_session().matcher.len(), 0));
+    // Ctrl+F in the field selects its query too.
+    context.simulate_keystrokes(find);
+    context.simulate_keystrokes("b a r");
+    assert_eq!(current(context), ("bar".into(), 1, Some(0)));
+    context.simulate_keystrokes("escape");
+    context.update(|_, cx| assert!(!editor.read(cx).search_session().open));
+}
+
 // HERDR: what Tab inserts in a script editor made from `init`, which may set
 // the indent with `EditorState.new` options or `set_tab_size`.
 fn editor_tab_inserts(cx: &mut TestAppContext, init: &str) -> String {

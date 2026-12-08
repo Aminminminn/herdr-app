@@ -11,9 +11,12 @@
   - Herdr draws on the Windows GPU with nothing to set, and starts about 0.8 s faster.
   - Ctrl+V pastes clipboard text at a prompt, as in Windows Terminal. Full-screen programs such as vim still get Ctrl+V.
 - Terminal output and windows without focus draw up to the display rate, about twice as often as before. On battery, windows without focus keep the old rate.
+- The Files preview colors Kotlin. In Java and Kotlin files, Ctrl+click (Cmd+click on macOS) on a name goes to where it is declared, and the back arrow returns.
+- Ctrl+F (Cmd+F on macOS) finds text in the Files preview and in mod editors. Enter and Shift+Enter go to the next and previous match, and Escape closes the find bar.
 
 ### Fixed
 - Herdr draws on the GPU, not on the CPU, when the GPU offers only OpenGL ES 3.0.
+- In the Files preview, quotes and comment marks take the color of their string or comment, and Java class names, constants and annotations have colors.
 - Agents in Herdr keep their transcripts when Claude Code started Herdr.
 - On Linux with Wayland, a slow clipboard no longer freezes the window when you paste. Keys you type meanwhile come after the pasted text.
 

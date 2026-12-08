@@ -166,3 +166,105 @@ test("Files uses guest shell only for WSL or remote folders on Windows", async (
     }
   }
 });
+
+const definitions = await import("../defaults/mods/files/definitions.js");
+// The click on the `nth` whole-name occurrence of `word`, one character in.
+const clickOn = (text: string, word: string, nth = 0) => {
+  const all = [...text.matchAll(new RegExp(`(?<![A-Za-z0-9_$])${word}(?![A-Za-z0-9_$])`, "g"))];
+  return definitions.wordAt(text, all[nth].index! + 1);
+};
+const lineWith = (text: string, needle: string) => text.split("\n").findIndex(line => line.includes(needle));
+const declaredAt = (text: string, word: string, nth: number) => definitions.localDefinitions(text, clickOn(text, word, nth))[0]?.line ?? null;
+
+const JAVA = `package demo;
+
+public class Greeter extends Base implements Speaker {
+    private static final int MAX_SIZE = 3;
+    private final String name;
+
+    public Greeter(String name) {
+        this.name = name;
+    }
+
+    @Override
+    public String greet(String other, int times) {
+        String message = "Hi " + other;
+        for (int i = 0; i < times; i++) {
+            message = helper(message);
+        }
+        return message + name + MAX_SIZE;
+    }
+
+    private static <T> List<T> helper(T value) {
+        return List.of(value);
+    }
+}`;
+
+const KOTLIN = `package demo
+
+data class User(val name: String, val age: Int) {
+    fun greet(other: User): String {
+        val text = "Hi \${other.name}"
+        return shout(text) + name
+    }
+}
+
+fun User.shout(value: String) = value.uppercase()
+
+fun main() {
+    val user = User("Ann", 3)
+    println(user.greet(user))
+}`;
+
+test("Files finds Java declarations in the shown file, in scope", () => {
+  expect(declaredAt(JAVA, "helper", 0)).toBe(lineWith(JAVA, "List<T> helper("));
+  expect(declaredAt(JAVA, "message", 3)).toBe(lineWith(JAVA, "String message ="));
+  // The constructor's parameter is out of scope in greet: the field is meant.
+  expect(declaredAt(JAVA, "name", 4)).toBe(lineWith(JAVA, "private final String name;"));
+  expect(declaredAt(JAVA, "name", 3)).toBe(lineWith(JAVA, "public Greeter(String name)"));
+  expect(declaredAt(JAVA, "MAX_SIZE", 1)).toBe(lineWith(JAVA, "MAX_SIZE = 3"));
+  expect(definitions.localDefinitions(JAVA, clickOn(JAVA, "greet", 0))).toEqual([]);
+  expect(definitions.wordAt(JAVA, JAVA.indexOf("return") + 2)).toBeNull();
+});
+
+test("Files finds Kotlin declarations in the shown file", () => {
+  expect(declaredAt(KOTLIN, "shout", 0)).toBe(lineWith(KOTLIN, "fun User.shout("));
+  expect(declaredAt(KOTLIN, "text", 1)).toBe(lineWith(KOTLIN, "val text ="));
+  expect(declaredAt(KOTLIN, "name", 1)).toBe(lineWith(KOTLIN, "data class User("));
+  expect(declaredAt(KOTLIN, "other", 1)).toBe(lineWith(KOTLIN, "fun greet(other"));
+  expect(declaredAt(KOTLIN, "User", 3)).toBe(lineWith(KOTLIN, "data class User("));
+  expect(declaredAt(KOTLIN, "value", 1)).toBe(lineWith(KOTLIN, "fun User.shout("));
+});
+
+test("Files tells declarations from calls", () => {
+  const kind = definitions.declarationKind;
+  expect(kind("    public Greeter(String name) {", "Greeter")).toBe(definitions.FUNCTION_KIND);
+  expect(kind("    public static <K, V> Map<K, List<V>> group(List<V> items) {", "group")).toBe(definitions.FUNCTION_KIND);
+  expect(kind("    void run(int times);", "run")).toBe(definitions.FUNCTION_KIND);
+  expect(kind("inline fun <reified T> List<T>.second(): T? = null", "second")).toBe(definitions.FUNCTION_KIND);
+  expect(kind("object Registry {", "Registry")).toBe(definitions.TYPE_KIND);
+  for (const [line, word] of [["            message = helper(message);", "helper"], ["        return helper(x);", "helper"],
+    ["        Foo f = new Foo(1);", "Foo"], ["    // class Greeter is old", "Greeter"], ["    val x = shout(text)", "shout"]]) {
+    expect(kind(line, word)).toBeNull();
+  }
+});
+
+test("Files ranks declarations from other files", () => {
+  const base = { word: "Base", call: false, member: false };
+  expect(definitions.rankDefinitions([
+    { path: "src/a/Base.java", line: 3, text: "public abstract class Base {" },
+    { path: "src/b/Other.java", line: 10, text: "class Base2 extends Base {" },
+    { path: "src/c/Util.kt", line: 1, text: "typealias Base = String" },
+  ], base, "src/a/Greeter.java").map((m: { path: string }) => m.path)).toEqual(["src/a/Base.java"]);
+  const run = { word: "run", call: true, member: true };
+  expect(definitions.rankDefinitions([
+    { path: "x/far/Task.java", line: 4, text: "    public void run() {" },
+    { path: "src/a/Job.kt", line: 2, text: "    override fun run() = Unit" },
+    { path: "src/a/Greeter.java", line: 7, text: "    void run() {" },
+    { path: "x/Y.java", line: 5, text: "        String run = null;" },
+    { path: "x/Z.java", line: 5, text: "        task.run();" },
+  ], run, "src/a/Greeter.java").map((m: { path: string; line: number }) => `${m.path}:${m.line}`)).toEqual(["src/a/Job.kt:2", "x/far/Task.java:4"]);
+  expect(definitions.parseGrep("src/A.java\u00003\u0000class A {\n./B.kt\u000012:fun b() = 1:2\n")).toEqual([
+    { path: "src/A.java", line: 3, text: "class A {" }, { path: "B.kt", line: 12, text: "fun b() = 1:2" },
+  ]);
+});

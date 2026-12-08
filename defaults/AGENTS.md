@@ -214,7 +214,12 @@ a space picker) and `win98` ("Herdr 98", a desktop in the `win98` mod).
 Add a layout by writing a new file. The Files panel supports Windows folder paths with spaces,
 parentheses and apostrophes, and preserves Unicode file and folder names
 (including Chinese). Directory links expand as folders; their contents load
-only when expanded. For either panel, put `bare` in the layout block's
+only when expanded. Its preview colors code, Kotlin included. In a Java or
+Kotlin file, Ctrl+click (Cmd+click on macOS) on a name goes to where it is
+declared, found by the shape of the line in the `.java`, `.kt` and `.kts`
+files under the shown folder (`git grep`, else `grep`). Several matches
+show as a list. The back arrow returns. Ctrl+F (Cmd+F on macOS) finds in
+the shown file. For either panel, put `bare` in the layout block's
 `content.props`. For example,
 `"content": { "mod": "files", "props": { "bare": true } }` drops the
 panel's border, rounded corners and background so the layout's surface
@@ -1428,7 +1433,10 @@ When `s.position` is present, place a popup with
 `EditorState.new({
 language, value, readonly, font_family: settings().font_family, syntax: {
 keyword: theme().ansi5, ... } })` + `Editor.new(state)` is a code view (readonly)
-or editor with syntax highlighting, line numbers and folding. For Markdown
+or editor with syntax highlighting, line numbers and folding. Ctrl+F (Cmd+F
+on macOS) in it opens a find bar at its top right: Enter and Shift+Enter go to
+the next and previous match, and Escape closes the bar and selects the match.
+`language` is a name or a file extension (`java`, `kt`, `rs`). For Markdown
 source, set `language: "markdown"` or `"md"`. The `syntax` keys are `heading`,
 `strong`, `emphasis`, `code`, `quote`, `list`, and `link` (the URL). Use
 `theme()` colors for light and dark layouts. Built-in syntax colors use a
