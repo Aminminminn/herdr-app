@@ -224,7 +224,13 @@ at the click, of where it is declared: in the shown file, else in the
 `.java`, `.kt` and `.kts` files under the shown folder, found by the shape
 of the line (`git grep`, else `grep`). A click on one, or the arrow keys and
 Enter, goes there, and Escape closes the list. The back arrow returns.
-Ctrl+F (Cmd+F on macOS) finds in the shown file. For either panel, put `bare` in the layout block's
+Ctrl+F (Cmd+F on macOS) finds in the shown file. The field above the tree
+searches the files under the folder: it lists the files whose path holds
+every word typed, file names first. Up and Down choose one, Enter or a click
+opens it, and Escape empties the field. In a Git folder it searches Git's
+files (tracked and untracked, not ignored); elsewhere it skips `.git`,
+`build`, `.gradle`, `node_modules`, `target` and `out`. It knows 100,000
+files at most. For either panel, put `bare` in the layout block's
 `content.props`. For example,
 `"content": { "mod": "files", "props": { "bare": true } }` drops the
 panel's border, rounded corners and background so the layout's surface

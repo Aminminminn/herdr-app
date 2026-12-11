@@ -6,15 +6,14 @@ import { join } from "node:path";
 const source = await readFile(new URL("../defaults/mods/files/main.js", import.meta.url), "utf8");
 const directorySource = source.slice(source.indexOf("async function directory("), source.indexOf("\nexport default class"));
 const loadDirectory = (exec: Function, platform: string, settings = {}) => new Function("exec", "window", "settings", `${directorySource}; return directory;`)(exec, () => ({ platform }), () => settings);
-const directory = loadDirectory(
-  async (command: string, args: string[]) => {
-    // Hidden like the app's spawns: a visible console would give PowerShell UTF-8 and hide code page bugs.
-    const p = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe", windowsHide: true });
-    const [code, stdout, stderr] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
-    return { code, stdout, stderr };
-  },
-  process.platform === "win32" ? "windows" : process.platform,
-);
+// Hidden like the app's spawns: a visible console would give PowerShell UTF-8 and hide code page bugs.
+const execHere = async (command: string, args: string[], options: { cwd?: string } = {}) => {
+  const p = Bun.spawn([command, ...args], { cwd: options.cwd, stdout: "pipe", stderr: "pipe", windowsHide: true });
+  const [code, stdout, stderr] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
+  return { code, stdout, stderr };
+};
+const hostPlatform = process.platform === "win32" ? "windows" : process.platform;
+const directory = loadDirectory(execHere, hostPlatform);
 
 test("Files previews guest files under / without constructing a UNC path", async () => {
   const reads: string[] = [];
@@ -163,6 +162,88 @@ test("Files uses guest shell only for WSL or remote folders on Windows", async (
     if (command === "sh") {
       expect(calls[0][1].at(-1)).toBe(path);
       expect(calls[0][2]).toEqual({ on });
+    }
+  }
+});
+
+const search = await import("../defaults/mods/files/search.js");
+const loadListFiles = (exec: Function, platform: string, settings = {}) =>
+  new Function("exec", "window", "settings", "parsePaths", "WALK", "WALK_POWERSHELL", `${directorySource}; return listFiles;`)(
+    exec, () => ({ platform }), () => settings, search.parsePaths, search.WALK, search.WALK_POWERSHELL,
+  );
+
+test("Files search lists each path once and drops a path that exec cut", () => {
+  expect(search.parsePaths("a.txt\0src/b.js\0a.txt\0")).toEqual({ paths: ["a.txt", "src/b.js"], limited: false });
+  expect(search.parsePaths("./x/y.md\0./z\0")).toEqual({ paths: ["x/y.md", "z"], limited: false });
+  expect(search.parsePaths("a\0b/ha")).toEqual({ paths: ["a"], limited: true });
+  expect(search.parsePaths("")).toEqual({ paths: [], limited: false });
+  const many = search.parsePaths(Array.from({ length: search.MAX_FILES + 5 }, (_, i) => `f${i}\0`).join(""));
+  expect([many.paths.length, many.limited]).toEqual([search.MAX_FILES, true]);
+});
+
+test("Files search finds every word in the path, file names first", () => {
+  const paths = ["src/main.js", "docs/main-notes.md", "src/mains/x.txt", "tests/remain.js", "README.md", "src/Main.java"];
+  // Names that start with the word, the shorter path first, then names that hold it, then folders that hold it.
+  expect(search.searchFiles(paths, "main")).toEqual({
+    matches: ["src/main.js", "src/Main.java", "docs/main-notes.md", "tests/remain.js", "src/mains/x.txt"], total: 5,
+  });
+  expect(search.searchFiles(paths, "src JS").matches).toEqual(["src/main.js"]);
+  expect(search.searchFiles(paths, "main", 2)).toEqual({ matches: ["src/main.js", "src/Main.java"], total: 5 });
+  expect(search.searchFiles(paths, "  ")).toEqual({ matches: [], total: 0 });
+  const lower = paths.map((path) => path.toLowerCase());
+  expect(search.searchFiles(paths, "MAIN", search.SHOWN, lower)).toEqual(search.searchFiles(paths, "main"));
+});
+
+test("Files search walks a folder outside Git without build output or folder links, and asks Git inside one", async () => {
+  const root = await mkdtemp(join(tmpdir(), "herdr-files-search-"));
+  const list = loadListFiles(execHere, hostPlatform);
+  try {
+    for (const path of ["src/a.js", "src/deep/b.txt", "build/c.o", "node_modules/p/i.js", "src/build", "中文 O'Brien.md"]) {
+      await mkdir(join(root, path, ".."), { recursive: true });
+      await writeFile(join(root, path), "x");
+    }
+    await symlink(join(root, "src"), join(root, "src-link"), process.platform === "win32" ? "junction" : "dir");
+    const walked = await list(root, null);
+    expect(walked.paths.sort()).toEqual(["src/a.js", "src/build", "src/deep/b.txt", "中文 O'Brien.md"].sort());
+    expect(walked.limited).toBe(false);
+    await rm(join(root, "src-link"), { recursive: false, force: true });
+    await writeFile(join(root, ".gitignore"), "*.txt\n");
+    expect((await execHere("git", ["init", "-q"], { cwd: root })).code).toBe(0);
+    // Git's tracked and untracked files, without the ignored ones: Git decides what is build output.
+    expect((await list(root, null)).paths.sort()).toEqual(
+      [".gitignore", "build/c.o", "node_modules/p/i.js", "src/a.js", "src/build", "中文 O'Brien.md"].sort(),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Files search walks only when Git lists nothing, with PowerShell where Windows has no sh", async () => {
+  for (const [platform, wsl, on, git, walker] of [
+    ["linux", null, null, { code: 0, stdout: "a.txt\0" }, null],
+    ["linux", null, null, { code: 128, stdout: "" }, "sh"],
+    // A folder that Git ignores as a whole.
+    ["linux", null, null, { code: 0, stdout: "" }, "sh"],
+    ["windows", null, null, { code: 128, stdout: "" }, "powershell"],
+    ["windows", "Ubuntu", null, { code: 128, stdout: "" }, "sh"],
+    ["linux", null, "winvm", { code: 128, stdout: "" }, "powershell"],
+  ] as [string, string | null, string | null, { code: number; stdout: string }, string | null][]) {
+    const calls: { command: string; args: string[]; options: { cwd?: string; on?: string | null } }[] = [];
+    const list = loadListFiles(async (command: string, args: string[], options: { cwd?: string; on?: string | null }) => {
+      calls.push({ command, args, options });
+      if (command === "git") return { ...git, stderr: "" };
+      if (command === "sh" && on === "winvm") throw new Error("herdr.exec: cannot start sh: program not found");
+      return { code: 0, stdout: "b.txt\0", stderr: "" };
+    }, platform, { wsl });
+    const root = "C:/O’Brien's $folder";
+    expect((await list(root, on)).paths).toEqual(walker ? ["b.txt"] : ["a.txt"]);
+    expect(calls[0]).toMatchObject({ command: "git", options: { cwd: root, on } });
+    if (!walker) expect(calls).toHaveLength(1);
+    else {
+      const last = calls.at(-1)!;
+      expect(last.command).toBe(walker);
+      if (walker === "sh") expect(last).toMatchObject({ args: ["-c", search.WALK], options: { cwd: root, on } });
+      else expect(last.args.at(-1)).toContain(`& { ${search.WALK_POWERSHELL} } 'C:/O’’Brien''s $folder'`);
     }
   }
 });

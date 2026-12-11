@@ -1,8 +1,9 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Editor, EditorState, ScrollHandle, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props } from "herdr";
 import { LANGUAGES, wordAt, localDefinitions, shownDefinitions, searchPatterns, rankDefinitions, parseGrep, column } from "./definitions.js";
+import { SKIPPED, WALK, WALK_POWERSHELL, SHOWN, parsePaths, searchFiles } from "./search.js";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -70,6 +71,8 @@ const lineStart = (text, line) => {
 };
 const target = (match, word) => ({ file: match.path, line: match.line - 1, column: column(match.text, word), length: word.length });
 const KINDS = { type: "type", function: "function", field: "field", local: "local" };
+const markColor = (mark, t) => mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked;
+const thousands = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 const PEEK_ROW = 26, PEEK_ROWS = 8;
 
 async function directory(path, on) {
@@ -97,6 +100,30 @@ async function directory(path, on) {
   return out;
 }
 
+// Every file under `root` for the search, as paths under it: `{ paths, limited }`.
+// Git's files without the ignored ones, else a walk without build output. An
+// empty Git list (a folder Git ignores) gets a walk too.
+async function listFiles(root, on) {
+  const git = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, on, timeout: 20000 }).catch(() => null);
+  const listed = git?.code === 0 ? parsePaths(git.stdout) : null;
+  if (listed?.paths.length) return listed;
+  const windowsWalk = async () => {
+    // As in `directory`: UTF-8 output, and curly single quotes doubled like '.
+    const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { " + WALK_POWERSHELL + " } '" + root.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on, timeout: 20000 });
+    if (r.code !== 0) throw new Error(r.stderr || "Cannot list the files of this folder");
+    return parsePaths(r.stdout);
+  };
+  if (!on && window()?.platform === "windows" && !settings()?.wsl) return windowsWalk();
+  let r;
+  try { r = await exec("sh", ["-c", WALK], { cwd: root, on, timeout: 20000 }); }
+  catch (e) {
+    if (on && String(e).includes("cannot start sh: program not found")) return windowsWalk();
+    throw e;
+  }
+  if (r.code !== 0) throw new Error(r.stderr || "Cannot list the files of this folder");
+  return parsePaths(r.stdout);
+}
+
 export default class Files extends View {
   init(_props, cx) {
     this.saved = new Map();
@@ -107,6 +134,20 @@ export default class Files extends View {
     this.peek = null; this.peekFocus = cx.focus_handle(); this.peekScroll = ScrollHandle.new();
     // Holds the keyboard while a jump loads another file: the code takes it only if it is still there.
     this.loadFocus = cx.focus_handle();
+    // The search: the words typed, the files of the shown folder (`index`), what they match (`found`),
+    // and the match that Enter opens (`at`). The query stays when the focus goes to another folder.
+    this.query = ""; this.index = null; this.indexing = null; this.indexError = null; this.found = null; this.at = 0;
+    this.foundScroll = ScrollHandle.new();
+    this.search = InputState.new({ placeholder: "Search files" });
+    this.search.on("change", (_e, cx) => {
+      if (this.search.value() === this.query) return;
+      this.query = this.search.value(); this.at = 0;
+      this.foundScroll.scroll_to_item(0);
+      this.find(cx);
+    });
+    this.search.on("submit", (_e, cx) => this.openFound(this.at, cx));
+    this.search.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
+    this.search.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     this.refresh(cx);
     cx.timer.every(500, cx => this.refreshIfDue(cx));
   }
@@ -167,7 +208,7 @@ export default class Files extends View {
       const saved = this.saved.get(next);
       this.context = { key: next, cwd, on, dirtyAt: 0 }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
       this.pending = new Set(); this.marks = {}; this.show(null); this.error = null; this.limited = false; this.history = [];
-      this.loading = false;
+      this.loading = false; this.index = null; this.indexError = null; this.found = null; this.at = 0;
       if (saved?.file) this.show(saved.file, cx);
     }
     const context = this.context;
@@ -222,6 +263,8 @@ export default class Files extends View {
         if (!this.current(context)) return;
         if (context.dirtyAt <= covered) context.dirtyAt = 0;
         this.marks = marks; this.error = null;
+        // The search follows the folder's changes with the tree.
+        if (this.query.trim()) this.indexFiles(context, cx);
       } catch (e) { if (this.current(context)) this.error = String(e); }
       finally {
         if (this.context === context) this.loading = false;
@@ -413,7 +456,7 @@ export default class Files extends View {
     if (git?.code === 0) return parseGrep(git.stdout);
     if (git?.code === 1 && !git.stderr.trim()) return [];
     // Not a Git folder: grep it, without build output.
-    const r = await exec("grep", ["-rnIE", "--null", ...globs.map(g => `--include=${g}`), ...[".git", "build", ".gradle", "node_modules", "target", "out"].map(d => `--exclude-dir=${d}`), ...expressions, "."], { cwd, on, timeout: 20000 });
+    const r = await exec("grep", ["-rnIE", "--null", ...globs.map(g => `--include=${g}`), ...SKIPPED.map(d => `--exclude-dir=${d}`), ...expressions, "."], { cwd, on, timeout: 20000 });
     if (r.code > 1) throw new Error(r.stderr.trim() || "grep failed");
     return parseGrep(r.stdout);
   }
@@ -454,6 +497,104 @@ export default class Files extends View {
           .child(div().flex_none().text_size(10.5).text_color(t.dim).child(KINDS[m.kind] ?? "")))));
   }
 
+  // The files that the search shows. The first search in a folder lists its files first.
+  find(cx) {
+    const context = this.context;
+    if (!this.query.trim() || !context?.cwd) this.found = null;
+    else if (this.index?.key === context.key) this.match();
+    else this.indexFiles(context, cx);
+    cx.notify();
+  }
+
+  match() {
+    this.found = searchFiles(this.index.paths, this.query, SHOWN, this.index.lower);
+    this.at = Math.min(this.at, Math.max(0, this.found.matches.length - 1));
+  }
+
+  // Lists the files of the shown folder again. The last list stays in use until the new one is ready.
+  // Git still lists the files deleted from the working tree: the marks of the last refresh drop them.
+  indexFiles(context, cx) {
+    if (this.indexing === context) return;
+    this.indexing = context;
+    cx.spawn(async cx => {
+      try {
+        const listed = await listFiles(context.cwd, context.on);
+        if (!this.current(context)) return;
+        const deleted = Object.values(this.marks).includes("D");
+        const paths = deleted ? listed.paths.filter(path => this.marks[under(this.root, path)] !== "D") : listed.paths;
+        this.index = { key: context.key, paths, lower: paths.map(path => path.toLowerCase()), limited: listed.limited };
+        this.indexError = null;
+      } catch (e) { if (this.current(context)) this.indexError = String(e); }
+      finally {
+        if (this.indexing === context) this.indexing = null;
+        if (this.context === context) {
+          if (this.query.trim() && this.index?.key === context.key) this.match();
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  openFound(index, cx) {
+    const path = this.found?.matches[index];
+    if (path) this.open(path, cx);
+    cx.notify();
+  }
+
+  clearSearch(cx) {
+    this.query = ""; this.found = null; this.at = 0;
+    this.search.set_value("");
+    cx.notify();
+  }
+
+  // In the field, Up and Down choose a match, Enter opens it, and Escape empties the field.
+  searchKey(e, cx) {
+    const count = this.found?.matches.length ?? 0;
+    if (e.key === "escape" && this.query) this.clearSearch(cx);
+    else if ((e.key === "down" || e.key === "up") && count) {
+      this.at = (this.at + (e.key === "down" ? 1 : count - 1)) % count;
+      this.foundScroll.scroll_to_item(this.at);
+      cx.notify();
+    } else return;
+    cx.stop_propagation();
+  }
+
+  searchBar(t) {
+    return h_flex().id("files-search").flex_none().px(6).pt(6).items_center()
+      .on_key_down((e, cx) => this.searchKey(e, cx))
+      // A press anywhere in the box, the icon included, puts the keyboard in the field.
+      .child(h_flex().id("files-search-box").flex_1().min_w(0).h(28).pl(8).pr(4).gap(6).items_center().rounded(7).border_1()
+        .border_color(this.typing ? t.accent : t.border).bg(t.background).cursor_text()
+        .on_mouse_down("left", () => this.search.focus())
+        .child(svg("mods/files/search.svg").size(13).flex_none().text_color(t.dim))
+        .child(div().flex_1().min_w(0).h_full().child(Input.new(this.search).h_full().text_size(12.5).text_color(t.foreground)))
+        .when(Boolean(this.query), el => el.child(div().id("files-search-clear").px(5).rounded(4).flex_none().cursor_pointer().text_color(t.dim)
+          .hover(s => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => this.clearSearch(cx)).child("×"))));
+  }
+
+  // The matches, the best first: each file's name, its folder and its Git mark.
+  foundView(t) {
+    const found = this.found, matches = found?.matches ?? [];
+    const note = !this.root ? "No folder"
+      : !this.index ? this.indexError || "Searching…"
+      : !found?.total ? "No file matches"
+      : found.total > matches.length ? `${matches.length} of ${thousands(found.total)} matches · type more to narrow` : null;
+    return v_flex().id("files-found").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.foundScroll).p(6)
+      .children(matches.map((path, i) => {
+        const slash = path.lastIndexOf("/"), mark = this.marks[under(this.root, path)];
+        return h_flex().id(`files-found-${i}`).h(28).flex_none().px(8).gap(7).items_center().rounded(7).cursor_pointer()
+          .when(i === this.at, el => el.bg(t.selected))
+          .hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.openFound(i, cx))
+          .child(svg("mods/files/file.svg").size(14).flex_none().text_color(t.muted))
+          .child(div().flex_initial().min_w(0).truncate().child(path.slice(slash + 1)))
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(slash < 0 ? "" : path.slice(0, slash)))
+          .when(Boolean(mark), el => el.child(div().flex_none().text_size(11).text_color(markColor(mark, t)).child(mark)));
+      }))
+      .when(Boolean(note), el => el.child(div().p(8).text_size(12).text_color(t.dim).child(note)))
+      .when(Boolean(this.index?.limited), el => el.child(div().p(8).text_size(11).text_color(t.dim).child("Too many files: the search covers only part of this folder")));
+  }
+
   rows(prefix, depth, out, t) {
     if (out.length >= TOTAL || depth > 40) return out;
     for (const entry of this.entries.get(prefix) ?? []) {
@@ -464,7 +605,7 @@ export default class Files extends View {
         .child(entry.dir ? svg(`mods/files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/files/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
-        .when(Boolean(mark), el => el.child(div().text_size(11).text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark))));
+        .when(Boolean(mark), el => el.child(div().text_size(11).text_color(markColor(mark, t)).child(mark))));
       if (entry.dir && open) this.rows(path, depth + 1, out, t);
     }
     return out;
@@ -484,7 +625,7 @@ export default class Files extends View {
         .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => this.back(cx)).child("←")))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Files"))
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? "")))
-      .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
+      .when(!this.file, el => el.child(this.searchBar(t)).child(this.query.trim() ? this.foundView(t) : v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
       .when(Boolean(this.file), el => el.child(this.code
