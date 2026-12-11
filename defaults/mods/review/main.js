@@ -1,8 +1,8 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
-import { spaces, exec, readTextFile, writeTextFile, watchFolder, knownAgents, theme, settings, window, props, run } from "herdr";
+import { spaces, exec, readTextFile, writeTextFile, watchFolder, knownAgents, theme, settings, window, props, run, openOverlay } from "herdr";
 import { languageOf, tokenize } from "./syntax.js";
-import { READ, diffRows, numberOn, wrapText, changedFiles, fileTree, treeOrder, foldersOf, filterFiles, fileTypes, parseCommits, placeComments, reviewName, readReview, reviewText, nextId, where, reviewMessage, agentChoices } from "./review.js";
+import { READ, diffRows, numberOn, fileLineOf, wrapText, changedFiles, fileTree, treeOrder, foldersOf, filterFiles, fileTypes, parseCommits, placeComments, reviewName, readReview, reviewText, nextId, where, reviewMessage, agentChoices } from "./review.js";
 
 // A branch's changes since its base, with comments on lines for an agent to address.
 // The comments live in <git common dir>/herdr-review/<branch>.json, where the agent answers.
@@ -368,6 +368,22 @@ export default class Review extends View {
     if (!on) return writeTextFile(path, text, expected);
     const r = await exec("sh", ["-c", 'mkdir -p "$(dirname "$1")" && printf %s "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"', "sh", path, text], { on });
     if (r.code !== 0) throw new Error(r.stderr.trim() || "the write failed");
+  }
+
+  // The right-click menu of a file: Open in Files shows it in the Files panel, at `line` (1-based,
+  // as in the reviewed version) when given. A file that the review shows as deleted has nothing to
+  // show. A comment's file can be missing from the list (the agent reverted it, or another commit
+  // is shown): it opens as the working tree has it.
+  fileMenu(path, line) {
+    if (!this.repo || !path || this.files.find((f) => f.path === path)?.status === "D") return;
+    openOverlay({ mod: "menu", kind: "popup", width: 200, height: 60, props: { tab: "file", target: { folder: this.repo.root, file: path, on: this.repo.on, line } } });
+  }
+
+  // The menu of a comment (key "c:<id>", in the list or under its line): its file, at its line
+  // when the comment is on the branch's side.
+  commentMenu(key) {
+    const c = key.startsWith("c:") ? this.doc?.comments.find((o) => o.id === key.slice(2)) : null;
+    if (c) this.fileMenu(c.file, c.side === "new" ? c.line : null);
   }
 
   // `reveal`: a comment to show, from the list of comments. `follow`: the file list scrolls to the file,
@@ -856,6 +872,11 @@ export default class Review extends View {
           if (key.startsWith("d:")) { this.toggleFolder(key.slice(2), cx); return; }
           const c = key.startsWith("c:") ? this.doc?.comments.find((o) => o.id === key.slice(2)) : null;
           if (c) this.select(c.file, cx, c.id);
+        })
+        // A file, or a comment on a line of the branch's side, opens in the Files panel.
+        .on_item_secondary_click((key) => {
+          if (key.startsWith("f:")) this.fileMenu(key.slice(2), null);
+          else this.commentMenu(key);
         }),
       Scrollbar.vertical(id).mode("always").absolute().inset_0(),
     ];
@@ -959,7 +980,8 @@ export default class Review extends View {
 
   fileHeader(file, t) {
     const files = this.visibleFiles(), i = files.indexOf(file), viewed = this.isViewed(file);
-    return h_flex().h(36).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border).bg(t.surface)
+    return h_flex().id("review-file-header").h(36).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border).bg(t.surface)
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.fileMenu(file.path, null); })
       .child(div().w(12).flex_none().text_size(11).text_color(fileColor(t, file.status)).child(file.status))
       .child(div().flex_1().min_w(0).truncate().text_size(12.5).child(file.path))
       .child(div().flex_none().text_size(11).text_color(t.ansi2).child(file.fresh ? "new" : `+${file.add}`))
@@ -1118,7 +1140,11 @@ export default class Review extends View {
         const out = [];
         for (let i = range.start; i < range.end; i++) out.push(this.diffItem(L.items[i], L, t, font));
         return out;
-      }).track_scroll(this.diffScroll).absolute().inset_0().on_item_click((k, cx) => this.clickItem(k, cx)),
+      }).track_scroll(this.diffScroll).absolute().inset_0().on_item_click((k, cx) => this.clickItem(k, cx))
+        .on_item_secondary_click((k) => {
+          if (k.startsWith("r:")) this.fileMenu(file.path, fileLineOf(this.rows, Number(k.slice(2))));
+          else this.commentMenu(k);
+        }),
       Scrollbar.vertical("review-diff").mode("always").absolute().inset_0(),
     ];
   }

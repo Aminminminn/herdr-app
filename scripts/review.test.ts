@@ -20,6 +20,15 @@ test("Review numbers each side of a diff and shows tabs as spaces", () => {
   expect(review.numberOn(rows[2], "old")).toBe(4);
 });
 
+test("Review opens a diff row in Files at the line it stands for in the reviewed file", () => {
+  const rows = review.diffRows(DIFF);
+  expect(rows.map((_: unknown, i: number) => review.fileLineOf(rows, i))).toEqual([null, 3, 4, 4, 5, 6]);
+  // Removed lines at the end of a hunk stand for the line after the last kept one. In a hunk that
+  // keeps no line, `+7,0` names the line before the removed ones: line 8 took their place.
+  const end = review.diffRows(["@@ -1,3 +1,1 @@", " a", "-b", "-c", "@@ -9,1 +7,0 @@", "-z", "@@ -1,2 +0,0 @@", "-x", "-y"]);
+  expect(end.map((_: unknown, i: number) => review.fileLineOf(end, i))).toEqual([null, 1, 2, 2, null, 8, null, 1, 1]);
+});
+
 test("Review lists changed files, without mode-only changes, with untracked ones as new", () => {
   const numstat = "1\t2\tsrc/a.rs\0-\t-\timg.png\0" + "0\t0\tmode.sh\0";
   const nameStatus = "M\0src/a.rs\0A\0img.png\0M\0mode.sh\0";

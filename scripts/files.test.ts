@@ -248,6 +248,79 @@ test("Files search walks only when Git lists nothing, with PowerShell where Wind
   }
 });
 
+const reveal = await import("../defaults/mods/menu/reveal.js");
+
+test("Open in Files shows the layout's Files block and every node above it", async () => {
+  const changes = { id: "changes", type: "block", content: { mod: "changes" } };
+  const body = { id: "panel-body", type: "stack", active: "changes", children: [{ id: "files", type: "block", content: { mod: "files" } }, changes] };
+  const root = { id: "root", type: "row", children: [{ id: "main", type: "block", content: { mod: "pane" } }, { id: "panel", type: "column", hidden: true, children: [body] }] };
+  expect(reveal.revealSteps(root, "files")).toEqual({ steps: [["layout.show", { id: "panel" }], ["layout.select", { stack: "panel-body", child: "files" }]] });
+  expect(reveal.revealSteps({ ...root, children: [root.children[0], { ...root.children[1], hidden: false, children: [{ ...body, active: "files" }] }] }, "files")).toEqual({ steps: [] });
+  expect(reveal.revealSteps({ id: "root", type: "row", children: [changes] }, "files")).toEqual({ error: "missing" });
+  // The commands name nodes by id: a stack to switch or a hidden node without one cannot change.
+  const { id: _stack, ...nameless } = body;
+  expect(reveal.revealSteps({ ...root, children: [root.children[0], { ...root.children[1], hidden: false, children: [nameless] }] }, "files")).toEqual({ error: "no-id" });
+  const { id: _panel, ...hiddenNameless } = root.children[1];
+  expect(reveal.revealSteps({ ...root, children: [root.children[0], { ...hiddenNameless, children: [{ ...body, active: "files" }] }] }, "files")).toEqual({ error: "no-id" });
+  // A layout option that sets the panel's visibility wins over its own `hidden`: layout.show refuses it.
+  const options = { side: { kind: "switch", label: "Side panel", default: false, set: { on: { panel: { hidden: false } }, off: { panel: { hidden: true } } } } };
+  expect(reveal.revealSteps({ ...root, options }, "files")).toEqual({ error: "option", label: "Side panel" });
+  expect(reveal.revealSteps({ ...root, options }, "files", { side: true })).toEqual({ steps: [["layout.select", { stack: "panel-body", child: "files" }]] });
+  // The shipped main layout keeps Files in its hidden side panel.
+  const main = JSON.parse(await readFile(new URL("../defaults/layouts/main.json", import.meta.url), "utf8"));
+  expect(reveal.revealSteps(main, "files")).toEqual({ steps: [["layout.show", { id: "panel" }]] });
+});
+
+test("Files shows the file that Open in Files asks for, in its folder, until the focus moves", () => {
+  let focus = { space: "s1", tab: "review", pane: "p9", terminal: null, cwd: null };
+  const cleared: unknown[] = [];
+  const Files = new Function("View", "spaces", "panes", "focused", "setShared", `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`)(
+    class {}, () => [{ id: "s1", active: true, folder: "/home/me", machine: null }], () => [], () => focus,
+    (key: string, value: unknown) => cleared.push([key, value]),
+  );
+  const files = new Files(), shown: unknown[] = [];
+  files.refresh = () => {};
+  files.show = (path: string, _cx: unknown, at: unknown) => shown.push([path, at]);
+  const home = { cwd: "/home/me", on: null, space: "s1" };
+  expect(files.where()).toEqual(home);
+  // A request without a folder or a file changes nothing.
+  files.openAsked({ folder: 3, file: "src/a.rs", at: 1 }, {});
+  expect([shown, files.where()]).toEqual([[], home]);
+  // Each request is cleared once seen: the value is persisted, and a restart must not show it again.
+  expect(cleared).toEqual([["files.open", null]]);
+  files.openAsked({ folder: "/repo", file: "src/a.rs", on: null, line: 12, at: 2 }, {});
+  expect(shown).toEqual([["src/a.rs", { file: "src/a.rs", line: 11, column: 0, length: 0 }]]);
+  expect(files.asked).toBe(2);
+  expect(files.where()).toEqual({ cwd: "/repo", on: null, space: "s1" });
+  // Another tab in the same folder ends it, and coming back does not bring it back.
+  focus = { ...focus, tab: "t2", pane: "p1" };
+  expect(files.where()).toEqual(home);
+  focus = { ...focus, tab: "review", pane: "p9" };
+  expect(files.where()).toEqual(home);
+  files.openAsked({ folder: "/repo", file: "README.md", on: "devbox", line: null, at: 3 }, {});
+  expect(shown.at(-1)).toEqual(["README.md", null]);
+  expect(files.where()).toEqual({ cwd: "/repo", on: "devbox", space: "s1" });
+  expect(cleared.length).toBe(3);
+});
+
+test("Files shows the last line when asked for a line past the end", async () => {
+  const Files = new Function("View", "settings", `${source.replace(/^import .*;$/gm, "").replace("export default class", "class")}; return Files;`)(
+    class {}, () => ({ font_size: 13 }),
+  );
+  const files = new Files(), selected: unknown[] = [];
+  const state = { value: () => "a\nbb\nccc\n", set_selected_range: (range: unknown) => selected.push(range) };
+  files.code = state;
+  const reveal = async (line: number) => {
+    let done: Promise<unknown> = Promise.resolve();
+    files.reveal(state, { line, column: 0, length: 0 }, { spawn: (f: (cx: unknown) => Promise<unknown>) => { done = f({ sleep: async () => {} }); } });
+    await done;
+    return selected.at(-1);
+  };
+  // Lines removed at the end of a file stand for the line after the last one: the last line shows.
+  expect(await reveal(9)).toEqual({ start: 5, end: 5 });
+  expect(await reveal(1)).toEqual({ start: 2, end: 2 });
+});
+
 const definitions = await import("../defaults/mods/files/definitions.js");
 // The click on the `nth` whole-name occurrence of `word`, one character in.
 const clickOn = (text: string, word: string, nth = 0) => {

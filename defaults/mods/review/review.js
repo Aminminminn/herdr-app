@@ -30,6 +30,24 @@ export function diffRows(lines) {
 export const sideOf = (row) => row.kind === "-" ? "old" : "new";
 export const numberOn = (row, side) => side === "old" ? (row.kind === "-" ? row.old : undefined) : row.new;
 
+// The line of the reviewed file that diff row `i` stands for, 1-based, for Open in Files. A
+// removed line stands for the line that took its place: the next line of its hunk, else the line
+// after the last one before it, else the line after the one that a `+N,0` hunk header names (a
+// hunk that keeps no line). null for a hunk header. A line past the end is the Files panel's to
+// limit: it does not know the file.
+export function fileLineOf(rows, i) {
+  const row = rows[i];
+  if (!row?.kind || row.kind === "@") return null;
+  if (row.new !== undefined) return row.new;
+  for (let j = i + 1; j < rows.length && rows[j].kind !== "@"; j++) if (rows[j].new !== undefined) return rows[j].new;
+  for (let j = i - 1; j >= 0; j--) {
+    if (rows[j].new !== undefined) return rows[j].new + 1;
+    // A hunk that keeps no line: `+N,0` names the line before the removed ones.
+    if (rows[j].kind === "@") { const m = /\+(\d+)(?:,(\d+))?/.exec(rows[j].text); return m ? Number(m[1]) + (m[2] === "0" ? 1 : 0) || 1 : null; }
+  }
+  return null;
+}
+
 // Lines of at most `cols` characters, broken at spaces where possible: the script knows each
 // line, so it knows the height of the text before the window draws it.
 export function wrapText(text, cols) {

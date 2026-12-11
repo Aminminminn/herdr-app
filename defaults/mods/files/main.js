@@ -1,7 +1,7 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, ScrollHandle, InputState, Input } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, shared, setShared } from "herdr";
 import { LANGUAGES, wordAt, localDefinitions, shownDefinitions, searchPatterns, rankDefinitions, parseGrep, column } from "./definitions.js";
 import { SKIPPED, WALK, WALK_POWERSHELL, SHOWN, parsePaths, searchFiles } from "./search.js";
 
@@ -55,7 +55,8 @@ function location() {
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
   return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
 }
-const key = () => JSON.stringify(location());
+// Where the focus is: the folder, and the tab and pane, which another tab in the same folder changes.
+const focusKey = () => JSON.stringify([location(), focused()?.tab ?? null, focused()?.pane ?? null]);
 const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const PER_FOLDER = 500, TOTAL = 5000;
@@ -185,7 +186,30 @@ export default class Files extends View {
   }
 
   current(context) {
-    return this.context === context && key() === context.key;
+    return this.context === context && JSON.stringify(this.where()) === context.key;
+  }
+
+  // Where the panel looks: the folder that Open in Files asked for, while the focus stays where it
+  // was then, else the focused pane's folder.
+  where() {
+    const here = location();
+    if (this.pin && focusKey() === this.pin.from) return { cwd: this.pin.cwd, on: this.pin.on, space: here.space };
+    this.pin = null;
+    return here;
+  }
+
+  // Open in Files (the menu mod) asks through shared "files.open": { folder, file, on, line, at }.
+  // The first copy of the panel that sees a recent request shows it and clears it. The value is
+  // persisted: without the clear, a restart or another Files block would show it again.
+  openAsked(asked, cx) {
+    this.asked = asked.at;
+    setShared("files.open", null);
+    if (typeof asked.folder !== "string" || !asked.folder || typeof asked.file !== "string" || !asked.file) return;
+    this.pin = { cwd: asked.folder, on: typeof asked.on === "string" ? asked.on : null, from: focusKey() };
+    this.refresh(cx);
+    this.history = [];
+    const line = Number.isInteger(asked.line) && asked.line > 0 ? asked.line - 1 : null;
+    this.show(asked.file, cx, line === null ? null : { file: asked.file, line, column: 0, length: 0 });
   }
 
   async loadFolder(path, context) {
@@ -198,7 +222,7 @@ export default class Files extends View {
   }
 
   refresh(cx) {
-    const { cwd, on } = location(), next = key();
+    const here = this.where(), { cwd, on } = here, next = JSON.stringify(here);
     const visiting = next !== this.context?.key;
     if (visiting) {
       if (this.context) {
@@ -356,7 +380,10 @@ export default class Files extends View {
     cx.spawn(async cx => {
       if (wait) await cx.sleep(wait);
       if (this.code !== state) return;
-      const text = state.value(), start = Math.min(text.length, lineStart(text, line) + column);
+      // A line past the end (Open in Files on lines removed at the end of a file) shows the last line.
+      const text = state.value(), lines = text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
+      line = Math.min(line, Math.max(0, lines - 1));
+      const start = Math.min(text.length, lineStart(text, line) + column);
       const rows = Math.max(1, Math.floor((this.codeHeight || 400) / (settings().font_size * 1.6)) - 3);
       const below = lineStart(text, line + rows);
       state.set_selected_range({ start: below, end: below });
@@ -612,7 +639,9 @@ export default class Files extends View {
   }
 
   render(cx) {
-    if (key() !== this.context?.key) this.refresh(cx);
+    const asked = shared("files.open");
+    if (asked && typeof asked === "object" && asked.at !== this.asked && Date.now() - asked.at < 10000) this.openAsked(asked, cx);
+    if (JSON.stringify(this.where()) !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
     const t = theme();
     const font = this.code ? settings() : null;

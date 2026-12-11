@@ -14,7 +14,7 @@
 - The Files preview colors Kotlin. In Java and Kotlin files, Ctrl+click (Cmd+click on macOS) on a name lists where it is declared, and a click on one goes there. The back arrow returns.
 - Ctrl+F (Cmd+F on macOS) finds text in the Files preview and in mod editors. Enter and Shift+Enter go to the next and previous match, and Escape closes the find bar.
 - Search files in the Files panel: type in the field above the tree to list the files of the folder whose path holds every word, file names first. Enter or a click opens one, and Escape empties the field.
-- Review a branch as on GitHub or GitLab: Review branch in the + menu opens its changes since its base. Click a line to comment on it, then Send gives your comments to Claude Code or another agent in the repository. The agent's replies show next to your comments.
+- Review a branch as on GitHub or GitLab: Review branch in the + menu opens its changes since its base. Click a line to comment on it, then Send gives your comments to Claude Code or another agent in the repository. The agent's replies show next to your comments. Right-click a file or a line, then Open in Files, to read it in the Files panel.
 
 ### Fixed
 - Herdr draws on the GPU, not on the CPU, when the GPU offers only OpenGL ES 3.0.

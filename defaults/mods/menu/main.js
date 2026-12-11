@@ -1,11 +1,13 @@
 // Context menus (Herdr's items). Opened as a popup with
-// props { tab: "pane" | "tab" | "space" | "global", target }.
+// props { tab: "pane" | "tab" | "space" | "file" | "global", target }.
 // ↑/↓ move, Enter runs, Esc closes. An item is [label, command, args];
-// a command "worktree" opens the worktree dialog instead.
+// a command "worktree" opens the worktree dialog instead, and "files.open"
+// shows a file in the Files panel.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec } from "herdr";
+import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec, layout, layoutOptions, setShared, notify } from "herdr";
+import { revealSteps } from "./reveal.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s) {
@@ -61,6 +63,9 @@ function items(p, git) {
         ["New tab", "tab.new", { space: tg.space }],
         ["Close", "tab.close", { id: tg.id }],
       ];
+    // A file that another mod shows (the review tab's): `target` is { folder, file, on, line }.
+    case "file":
+      return [["Open in Files", "files.open", tg]];
     case "space":
       return [
         ["Rename", "space.rename", { id: tg.id }],
@@ -80,7 +85,21 @@ function items(p, git) {
   }
 }
 
+// Asks the Files panel to show `target.file` (a path under `target.folder`, at the 1-based
+// `target.line` if any), then shows the layout's Files block. The panel reads the request from
+// shared "files.open", and shows `folder` until the focus moves to another pane or tab. When the
+// commands cannot show the block, a note says why and no request is written.
+function openInFiles(target) {
+  const shown = revealSteps(layout(), "files", layoutOptions());
+  if (shown.error === "missing") return notify({ title: "This layout has no Files panel", level: "info" });
+  if (shown.error === "option") return notify({ title: "A layout option hides the Files panel", body: `Change "${shown.label}" in Settings → Look.`, level: "info" });
+  if (shown.error) return notify({ title: "Herdr cannot show this layout's Files panel", body: "A node above its block has no id.", level: "info" });
+  setShared("files.open", { folder: target.folder, file: target.file, on: target.on ?? null, line: target.line ?? null, at: Date.now() });
+  for (const [command, args] of shown.steps) run(command, args);
+}
+
 function menuIcon(command, args) {
+  if (command === "files.open") return "mods/workspace-chrome/file-text.svg";
   const name = command.endsWith(".close") ? "x" : command.endsWith(".rename") ? "square-pen" : command.endsWith(".new") ? "plus" : command === "worktree" ? "git-branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "settings" : command === "pane.split" ? (args?.direction === "down" ? "panel-bottom" : "panel-right") : command === "pane.zoom" ? "square" : "terminal";
   return `mods/workspace-chrome/${name}.svg`;
 }
@@ -161,6 +180,7 @@ export default class Menu extends View {
     if (!it) return;
     closeOverlay(props()?.overlay);
     if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
+    else if (it[1] === "files.open") openInFiles(it[2]);
     else run(it[1], it[2]);
   }
 

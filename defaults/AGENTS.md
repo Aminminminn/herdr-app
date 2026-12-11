@@ -230,8 +230,17 @@ every word typed, file names first. Up and Down choose one, Enter or a click
 opens it, and Escape empties the field. In a Git folder it searches Git's
 files (tracked and untracked, not ignored); elsewhere it skips `.git`,
 `build`, `.gradle`, `node_modules`, `target` and `out`. It knows 100,000
-files at most. For either panel, put `bare` in the layout block's
-`content.props`. For example,
+files at most. Open in Files, in the shipped `menu` mod, shows a file of
+another folder: the review tab opens it with
+`openOverlay({ mod: "menu", kind: "popup", width: 200, height: 60, props: { tab: "file", target: { folder, file, on, line } } })`
+(`file` under `folder`, `line` 1-based or null, `on` a machine or null). It
+writes `{ folder, file, on, line, at }` (`at`: `Date.now()`) to
+`shared("files.open")` and shows the layout's Files block. When it cannot (no
+Files block, a layout option hides it, or a node on its way has no id), a note
+says why and it writes nothing. The first Files panel that sees a request less
+than 10 s old shows it, sets `files.open` back to null, and shows `folder`
+until the focus goes to another pane or tab. For either panel, put `bare` in
+the layout block's `content.props`. For example,
 `"content": { "mod": "files", "props": { "bare": true } }` drops the
 panel's border, rounded corners and background so the layout's surface
 shows through. It uses a 32 pt header without a line beneath it.
@@ -1223,7 +1232,10 @@ commit menu after the base shows one commit of the branch alone, against its
 parent; ‹ and › go to the older and newer commit. Click a line to comment on it,
 Shift+click a second line for a range. Send pastes the comments not sent yet
 into an agent that works in the repository (`hc send`), or starts Claude Code
-with them in a new tab.
+with them in a new tab. Right-click a file, the file's header, a line of the
+diff or a comment, then Open in Files: the Files panel opens on that file as
+the working tree has it, at the line's number in the reviewed version (a
+removed line: the line that took its place). A deleted file has no menu.
 
 The comments live in `<git common dir>/herdr-review/<branch>.json` (`/` in the
 branch name becomes `~`), outside the working tree:
