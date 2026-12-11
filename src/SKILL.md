@@ -161,6 +161,15 @@ them, with your text in the alert:
 Remove the label when the wait ends, also when it fails:
 `hc label "$HC_TERMINAL_ID" herdr.needs=`.
 
+## Code reviews
+
+The `review` tab shows a branch's changes, and the person comments on lines:
+`herdr-app do tab.new --mod review --name Review --props '{"folder":"/path/to/repo"}'`.
+When the person sends a review to you, its comments arrive in your terminal
+with the path to its file, `<git common dir>/herdr-review/<branch>.json`.
+Address each comment. Then set its `status` to `addressed` and its `reply` to
+one line about what you did, and change no other field: the tab shows replies.
+
 ## Customize layouts, keys, or mods
 
 First read `~/.config/herdr-app/AGENTS.md` (or `$HERDR_APP_HOME/AGENTS.md` if

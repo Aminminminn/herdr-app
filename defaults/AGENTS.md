@@ -1196,6 +1196,46 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   space's repo, branch, ahead/behind and uncommitted changes). Shipped mods
   are Herdr's; duplicate with `mod.clone` before editing.
 
+### Code review: the `review` tab
+
+The shipped `review` mod is a tab that reviews a branch, as on GitHub or GitLab.
+Review branch in the + menu and in the palette opens it, and so does:
+
+```sh
+herdr-app do tab.new --mod review --name Review --props '{"folder":"/path/to/repo"}'
+```
+
+Without `folder`, it reviews the folder of the space that shows it first. It
+compares the branch with its base: the closest of `origin/HEAD`, `main`,
+`master`, `develop` and the branch's upstream, else the last tag. The base menu
+takes any branch, tag or commit. With uncommitted shows the working tree and
+new files too; Commits only shows the commits. The file list is a tree: a
+click on a folder closes or opens it, and Next and Prev follow the tree's order.
+The field above it shows only the files whose path holds every word typed, and
+Types hides file types (`.lock`) in every review tab until shown again. The
+commit menu after the base shows one commit of the branch alone, against its
+parent; ‹ and › go to the older and newer commit. Click a line to comment on it,
+Shift+click a second line for a range. Send pastes the comments not sent yet
+into an agent that works in the repository (`hc send`), or starts Claude Code
+with them in a new tab.
+
+The comments live in `<git common dir>/herdr-review/<branch>.json` (`/` in the
+branch name becomes `~`), outside the working tree:
+
+```json
+{ "version": 1, "branch": "feat/x", "base": "main", "summary": "", "viewed": { "src/a.rs": "3/1" },
+  "comments": [ { "id": "c1", "file": "src/a.rs", "side": "new", "line": 12, "end_line": 14,
+    "code": ["let a = 2;"], "body": "Why 2?", "status": "open", "reply": null, "sent": null } ] }
+```
+
+`side` is `new` for the branch's lines and `old` for removed lines, numbered as
+in the merge base. A comment made on one commit has `"commit": "<hash>"`: its
+lines are numbered as in that commit, or as in its parent for removed lines.
+An agent answers a comment: it sets `status` to `addressed`
+and `reply` to one line, and changes no other field. The tab reads the file
+again every few seconds and shows the reply; the person resolves or reopens the
+comment. When a line moves, the tab finds its comment again by `code`.
+
 ### Terminal link handlers
 
 In `mod.json`, declare what the mod can open:

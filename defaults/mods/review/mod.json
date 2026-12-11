@@ -1,0 +1,6 @@
+{
+  "place": "none",
+  "palette": [
+    { "title": "Review branch", "command": "tab.new", "args": { "mod": "review", "name": "Review" }, "words": "code review diff pull merge request comments agent" }
+  ]
+}
