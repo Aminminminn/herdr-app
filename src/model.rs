@@ -584,6 +584,21 @@ impl Model {
         true
     }
 
+    /// Ends a `herdr.needs` label: the agent shows the word the label hid, so
+    /// the next `set_word` judges the change from that word (a label removed
+    /// from an idle agent finishes nothing). True when the shown word changed.
+    pub fn unlabel(&mut self, address: &str, hidden: Option<String>) -> bool {
+        let Some(a) = self.agents.get_mut(address) else { return false };
+        if a.word == hidden {
+            return false;
+        }
+        a.word = hidden;
+        self.seq += 1;
+        a.seq = self.seq;
+        a.since = now_ms();
+        true
+    }
+
     /// Herdr's attention rule for a change of 7501 word: needing you always
     /// alerts; finishing alerts only if the person wasn't looking.
     pub fn alert(prev: Option<&str>, new: Option<&str>, looking: bool) -> Option<Alert> {
@@ -1121,6 +1136,26 @@ mod tests {
         assert_eq!(m.status("t1"), Some("idle"));
         m.set_word("t1", Some("blocked".into()), None, true);
         assert_eq!(m.rollup(&m.all_addresses()), Some("blocked"));
+    }
+
+    #[test]
+    fn a_removed_needs_label_finishes_only_what_finished_under_it() {
+        // The window shows `blocked` while the label is set, then `unlabel`s the
+        // word the label hid before it applies the new one.
+        let mut m = model_with_one();
+        m.set_word("t1", Some("idle".into()), None, true);
+        m.set_word("t1", Some("blocked".into()), None, false);
+        assert_eq!(m.status("t1"), Some("blocked"));
+        assert!(m.unlabel("t1", Some("idle".into())));
+        assert_eq!(Model::alert(Some("idle"), Some("idle"), false), None);
+        assert!(!m.set_word("t1", Some("idle".into()), None, false));
+        assert_eq!(m.status("t1"), Some("idle"));
+        // A turn that ended under the label is a finish.
+        m.set_word("t1", Some("blocked".into()), None, false);
+        m.unlabel("t1", Some("working".into()));
+        assert_eq!(Model::alert(Some("working"), Some("idle"), false), Some(Alert::Done));
+        m.set_word("t1", Some("idle".into()), None, false);
+        assert_eq!(m.status("t1"), Some("done"));
     }
 
     #[test]

@@ -152,6 +152,15 @@ older than 0.1.13, Herdr also ends hidden children when closing. `terminal.kill`
 always follows the sub-agent tree. Both walks stop at children with a pane or a
 `herdr.space` label. Core still applies parent-lifetime rules to every exit.
 
+## Waits outside the terminal
+
+When a command you run waits for the person in another window (a passphrase
+dialog, a browser sign-in), label your terminal so Herdr shows it as needing
+them, with your text in the alert:
+`hc label "$HC_TERMINAL_ID" herdr.needs="GPG waits for your passphrase"`.
+Remove the label when the wait ends, also when it fails:
+`hc label "$HC_TERMINAL_ID" herdr.needs=`.
+
 ## Customize layouts, keys, or mods
 
 First read `~/.config/herdr-app/AGENTS.md` (or `$HERDR_APP_HOME/AGENTS.md` if

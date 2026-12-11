@@ -165,6 +165,10 @@ the highlighted line shows where it will land.
   `kind` ("Claude Code asks for permission", "has a question", "needs a
   sign-in"; `error`: "stopped on an error"), and shows its `msg` ("approve
   Bash: cargo test", one line of 160 characters at most) above the space / tab.
+  A script that waits for the person outside the terminal (a passphrase
+  dialog in another window) labels it: `hc label t3 herdr.needs="GPG waits
+  for your passphrase"` shows it as needing you, with that text in the
+  alert, even a shell; `hc label t3 herdr.needs=` ends it (docs/labels.md).
 - **Sub-agents** are terminals an agent started with `hc run`: the core
   records the starter as `parent` (see `terminals()`). Parent addresses use
   the app's machine names, or a bare ID for this computer, when they can be

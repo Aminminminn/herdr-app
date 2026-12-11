@@ -1,9 +1,10 @@
 # Shared state in labels
 
-Herdr clients (the desktop app, the phone app, a terminal UI) share two
+Herdr clients (the desktop app, the phone app, a terminal UI) share three
 things through herdr-core terminal labels: which agents a person has seen,
-and which are pinned. Look at an agent on one client and it stops being
-"done" on all of them; pin it on one and it's pinned everywhere.
+which are pinned, and which wait for the person outside the terminal. Look
+at an agent on one client and it stops being "done" on all of them; pin it
+on one and it's pinned everywhere.
 
 Labels live on the terminal, so this state ends with it. Every client
 already gets them: `events.subscribe` snapshots carry `labels` and `turn`,
@@ -59,6 +60,23 @@ client's usual order.
 
 In the desktop app, mods pin with `terminal.pin {terminal, pinned}` and
 read `pinned` from `agents()`; they never write the label themselves.
+
+## `herdr.needs=<text>`: waits for the person elsewhere
+
+Present and non-empty: the terminal needs the person for something its
+program cannot report, such as a passphrase dialog in another window. The
+text says what to do, in a few words: "GPG waits for your passphrase in the
+Gpg4win dialog". The program that opened the wait writes it, and removes it
+(`herdr.needs=`) when the wait ends, also when it fails.
+
+Show the terminal as needing you while it is set, whatever its 7501 word,
+also when its program never reported one (a shell). Alert as for `blocked`,
+with the text as the agent's words. When it is removed, the 7501 word
+counts again, compared with the word from when the label came: a label
+removed from an idle agent finishes nothing. A label left behind by a program that crashed stays until
+someone removes it: `hc label t3 herdr.needs=`.
+
+The desktop app writes none: a person's own scripts do.
 
 ## Adding more
 

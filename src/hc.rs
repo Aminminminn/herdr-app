@@ -37,6 +37,13 @@ pub fn status_word(report: &Value) -> &Value {
     report.get("state").unwrap_or(if report.is_string() { report } else { &Value::Null })
 }
 
+/// What a `herdr.needs` label says the person must do (docs/labels.md): set by a
+/// program that waits for the person outside the terminal, such as a passphrase
+/// dialog in another window.
+pub fn needs(record: &Value) -> Option<&str> {
+    record.pointer("/labels/herdr.needs").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+}
+
 pub fn agent_since(record: &Value) -> Option<u64> {
     record[AGENT_SINCE].as_u64().or_else(|| record["status_ms"].as_u64()).filter(|&ms| ms > 0)
 }
@@ -174,11 +181,14 @@ impl EventLines {
                 Some(i) => {
                     let prev = &self.terminals[i];
                     let mut record = record.clone();
-                    if kind == "labels"
-                        && status_word(&prev["status"]) == status_word(&record["status"])
-                        && let Some(since) = agent_since(prev)
-                    {
-                        record[AGENT_SINCE] = since.into();
+                    if kind == "labels" && status_word(&prev["status"]) == status_word(&record["status"]) {
+                        // A `herdr.needs` label that starts or ends a wait changes the shown
+                        // word, and so when it began.
+                        if needs(prev).is_some() != needs(&record).is_some() {
+                            record[AGENT_SINCE] = crate::model::now_ms().into();
+                        } else if let Some(since) = agent_since(prev) {
+                            record[AGENT_SINCE] = since.into();
+                        }
                     }
                     self.terminals[i] = record;
                 }
@@ -706,6 +716,29 @@ mod tests {
             "record": {"address": "t1", "state": "live", "status": {"state": "idle"}, "status_ms": 455, "labels": {"herdr.seen": "1"}}
         }})));
         assert_eq!(agent_since(&lines.terminals[0]), Some(456));
+    }
+
+    #[test]
+    fn a_needs_label_starts_and_ends_the_wait_at_its_own_time() {
+        let mut lines = EventLines::new(&json!({"terminals": [
+            {"address": "t1", "state": "live", "status": {"state": "working"}, "status_ms": 123, "labels": {}}
+        ]}));
+        let labels = |lines: &mut EventLines, labels: Value| {
+            assert!(lines.apply(&json!({"terminal": "t1", "type": "labels", "data": {
+                "record": {"address": "t1", "state": "live", "status": {"state": "working"}, "status_ms": 123, "labels": labels}
+            }})));
+        };
+        // Blocked since the label came, not since the agent started working.
+        labels(&mut lines, json!({"herdr.needs": "GPG waits for your passphrase"}));
+        let waiting = agent_since(&lines.terminals[0]).unwrap();
+        assert!(waiting > 123);
+        // Another label while it waits keeps that time.
+        labels(&mut lines, json!({"herdr.needs": "GPG waits for your passphrase", "herdr.seen": "2"}));
+        assert_eq!(agent_since(&lines.terminals[0]), Some(waiting));
+        // An empty label ends the wait: a new time again.
+        labels(&mut lines, json!({"herdr.needs": "", "herdr.seen": "2"}));
+        assert!(agent_since(&lines.terminals[0]).unwrap() >= waiting);
+        assert_eq!(needs(&lines.terminals[0]), None);
     }
 
     #[test]

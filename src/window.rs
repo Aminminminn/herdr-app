@@ -4,7 +4,7 @@
 //! terminal is a mod. Commands (commands.rs) are the one way to change
 //! anything: keys, mods, menus and agents all run them.
 
-use crate::hc::Core;
+use crate::hc::{Core, needs};
 mod corners;
 mod floats;
 mod movable;
@@ -532,6 +532,8 @@ pub struct AppWindow {
     written_where: HashMap<String, String>,
     /// `herdr.seen` turns written but not yet back from the core.
     written_seen: HashMap<String, u64>,
+    /// The program's own word when a `herdr.needs` label came, by terminal, while the label is set.
+    hidden_words: HashMap<String, Option<String>>,
     /// Agents the person is looking at, and the turn they were shared as seen at.
     looked: HashMap<String, u64>,
     watched: Watched,
@@ -661,6 +663,7 @@ impl AppWindow {
             reply: None,
             written_where: HashMap::new(),
             written_seen: HashMap::new(),
+            hidden_words: HashMap::new(),
             looked: HashMap::new(),
             watched: Watched::default(),
             live: HashMap::new(),
@@ -2564,6 +2567,7 @@ impl AppWindow {
         let mut list = v.get("terminals").cloned().unwrap_or(Value::Array(vec![]));
         let mut live = HashMap::new();
         for t in list.as_array_mut().into_iter().flatten() {
+            let needed = needs(t).is_some();
             let Some(obj) = t.as_object_mut() else { continue };
             let report = obj.remove("status").unwrap_or(Value::Null);
             let word = crate::hc::status_word(&report).clone();
@@ -2574,10 +2578,17 @@ impl AppWindow {
             if let Some(title) = obj.get("title").and_then(Value::as_str).map(|t| crate::terminal::shown_title(t).into_owned()) {
                 obj.insert("title".into(), title.into());
             }
+            // The live record keeps the program's own word (`busy()` reads it);
+            // `shown_word` applies the label.
             if let Some(a) = obj.get("address").and_then(Value::as_str) {
                 live.insert(a.to_owned(), Value::Object(obj.clone()));
             }
             obj.remove(crate::hc::AGENT_SINCE);
+            // A `herdr.needs` label shows it as needing you, to mods too
+            // (`terminals()`, a sub-agent without a pane).
+            if needed {
+                obj.insert("status".into(), "blocked".into());
+            }
         }
         self.live = live;
         self.closing_terminals.retain(|addr, completed| !*completed || self.live.contains_key(addr));
@@ -2600,10 +2611,20 @@ impl AppWindow {
         let visible: HashSet<String> = self.visible_addresses().into_iter().collect();
         let mut alerts = Vec::new();
         for (addr, rec) in &self.live {
-            let word = rec.get("status").and_then(Value::as_str).map(str::to_owned);
+            let word = shown_word(rec).map(str::to_owned);
             let app = rec.get("report").and_then(|r| r.get("app")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
             let looking = visible.contains(addr) && self.window_active;
-            let prev = self.model.agents.get(addr).and_then(|a| a.word.clone());
+            let mut prev = self.model.agents.get(addr).and_then(|a| a.word.clone());
+            // While a `herdr.needs` label shows it blocked, remember the program's
+            // own word from when the label came. When the label goes, the change is
+            // judged from that word: a wait that ends on an idle agent finishes nothing.
+            if needs(rec).is_some() {
+                let own = rec.get("status").and_then(Value::as_str).map(str::to_owned);
+                self.hidden_words.entry(addr.clone()).or_insert(own);
+            } else if let Some(hidden) = self.hidden_words.remove(addr) {
+                changed |= self.model.unlabel(addr, hidden.clone());
+                prev = hidden;
+            }
             let child = rec.get("parent").and_then(Value::as_str).is_some_and(|p| !p.is_empty());
             if let Some(alert) = self.model.alert_for(addr, child, prev.as_deref(), word.as_deref(), looking) {
                 alerts.push((addr.clone(), alert, looking));
@@ -2614,6 +2635,7 @@ impl AppWindow {
             changed |= self.model.set_turn(addr, turn, label.max(self.written_seen.get(addr).copied()));
         }
         self.written_seen.retain(|a, _| self.live.contains_key(a));
+        self.hidden_words.retain(|a, _| self.live.contains_key(a));
         changed |= self.share_seen(cx);
         // Changes already made before Herdr started aren't news.
         if self.listed_once {
@@ -2658,6 +2680,8 @@ impl AppWindow {
         let name = rec
             .and_then(|r| r.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
             .or_else(|| app.as_deref().map(crate::programs::name))
+            // A shell that a `herdr.needs` label marks: its program's name.
+            .or_else(|| self.program(addr).get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
             .unwrap_or_else(|| "An agent".into());
         // A sub-agent lives where its top agent does.
         let home = self.root_agent(addr);
@@ -2666,11 +2690,13 @@ impl AppWindow {
             Some(format!("{} / {}", self.model.space_name(p, &self::home()), Model::tab_name(p, c)))
         });
         // What the agent waits for, and its own words for it: "approve Bash: cargo test".
+        // A `herdr.needs` label speaks for it while set.
         let report = rec.and_then(|r| r.get("report"));
         let said = |key: &str| report.and_then(|r| r.get(key)).and_then(Value::as_str);
-        let word = rec.and_then(|r| r.get("status")).and_then(Value::as_str);
-        let title = alert.title(&name, word, said("kind"));
-        let detail = said("msg").and_then(model::alert_detail);
+        let needed = rec.and_then(needs);
+        let word = rec.and_then(shown_word);
+        let title = alert.title(&name, word, if needed.is_some() { None } else { said("kind") });
+        let detail = needed.or_else(|| said("msg")).and_then(model::alert_detail);
         let level = if alert == model::Alert::Blocked { "error" } else { "info" };
         let lines: Vec<&str> = detail.as_deref().into_iter().chain(place.as_deref()).collect();
         // Under WSL, the toast is out of sight while the person is in another
@@ -6091,6 +6117,15 @@ fn kill_targets(mut doomed: Vec<String>, model: &Model, live: &HashMap<String, V
     doomed
 }
 
+/// The status word Herdr goes by: `blocked` while a `herdr.needs` label is set,
+/// else the program's own 7501 word.
+fn shown_word(rec: &Value) -> Option<&str> {
+    if needs(rec).is_some() {
+        return Some("blocked");
+    }
+    rec.get("status").and_then(Value::as_str)
+}
+
 fn running_argv(rec: &serde_json::Map<String, Value>) -> Option<&Value> {
     rec.get("foreground").and_then(|f| f.get("argv")).filter(|a| a.as_array().is_some_and(|a| !a.is_empty())).or_else(|| rec.get("argv"))
 }
@@ -6413,6 +6448,24 @@ mod tests {
 
     use gpui::{div, point, px, size, Context, IntoElement, Render, TestAppContext, Window};
     use gpui::prelude::*;
+
+    #[test]
+    fn a_needs_label_shows_the_terminal_blocked_until_it_is_removed() {
+        use super::{needs, shown_word};
+        use serde_json::json;
+
+        let working = json!({"status": "working", "labels": {"herdr.seen": "3"}});
+        assert_eq!((shown_word(&working), needs(&working)), (Some("working"), None));
+        let waiting = json!({"status": "working", "labels": {"herdr.needs": "GPG waits for your passphrase"}});
+        assert_eq!((shown_word(&waiting), needs(&waiting)), (Some("blocked"), Some("GPG waits for your passphrase")));
+        // A shell reports nothing: the label alone makes it need you.
+        let shell = json!({"status": null, "labels": {"herdr.needs": "type the passphrase"}});
+        assert_eq!(shown_word(&shell), Some("blocked"));
+        // An empty label is a removed one.
+        for removed in [json!({"status": "working", "labels": {"herdr.needs": " "}}), json!({"status": "working"})] {
+            assert_eq!((shown_word(&removed), needs(&removed)), (Some("working"), None));
+        }
+    }
 
     #[test]
     fn close_only_walks_hidden_children_on_older_cores() {
