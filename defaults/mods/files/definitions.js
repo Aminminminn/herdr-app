@@ -29,6 +29,13 @@ export const TYPE_KIND = "type", FUNCTION_KIND = "function", FIELD_KIND = "field
 const quote = (word) => word.replace(/\$/g, "\\$");
 const firstWord = (type) => type.trim().split(/[\s<.[]/)[0];
 
+/** Whether `line` has `word` as a parameter: `(final Type name,` in Java, `(name: Type` in Kotlin. */
+function isParameter(line, word) {
+  const w = quote(word);
+  return new RegExp(`[(,]\\s*(?:final\\s+)?(?:@[A-Za-z0-9_$.]+\\s+)*[A-Za-z0-9_$.<>\\[\\]?]+\\s+${w}\\s*[,)]`).test(line)
+    || new RegExp(`[(,]\\s*${w}\\s*:(?!:)`).test(line);
+}
+
 /**
  * The name around `offset` in `text`, or null: `{ word, start, end, call, member }`.
  * `call`: a call follows (`foo(`, `foo<T>(`). `member`: a dot comes before (`user.name`).
@@ -62,9 +69,7 @@ export function declarationKind(line, word) {
   const field = new RegExp(`^\\s*(${MODIFIERS})${TYPE}\\s+${w}\\s*(?:=|;|,|$)`).exec(code);
   // Without a modifier, a Java field looks like a local: only its own file finds it.
   if (field && !NOT_TYPES.has(firstWord(field[2]))) return field[1].trim() ? FIELD_KIND : LOCAL_KIND;
-  // Parameters: `(final Type name,` in Java, `(name: Type` in Kotlin.
-  if (new RegExp(`[(,]\\s*(?:final\\s+)?(?:@[A-Za-z0-9_$.]+\\s+)*[A-Za-z0-9_$.<>\\[\\]?]+\\s+${w}\\s*[,)]`).test(code)) return LOCAL_KIND;
-  if (new RegExp(`[(,]\\s*${w}\\s*:(?!:)`).test(code)) return LOCAL_KIND;
+  if (isParameter(code, word)) return LOCAL_KIND;
   return null;
 }
 
@@ -103,8 +108,10 @@ export function localDefinitions(text, at) {
     if (!lines[i].includes(at.word)) continue;
     const kind = declarationKind(lines[i], at.word), rank = preference(kind, at), col = column(lines[i], at.word);
     if (rank < 0 || starts[i] + col === at.start) continue;
-    const scoped = i === clickLine || (i < clickLine && open(text, starts[i] + lines[i].length, at.start));
-    // A parameter or a local names only what comes after it, in its block.
+    const scoped = i === clickLine || (i < clickLine && (isParameter(lines[i], at.word)
+      ? inBody(text, starts[i] + col, at.start)
+      : open(text, starts[i] + lines[i].length, at.start)));
+    // A parameter names only what is in its function's body, a local what comes after it in its block.
     if (kind === LOCAL_KIND && !scoped) continue;
     found.push({ line: i, column: col, kind, rank, scoped, distance: Math.abs(clickLine - i) });
   }
@@ -114,15 +121,62 @@ export function localDefinitions(text, at) {
 }
 
 /**
- * Whether the block a declaration line ends in is still open at `to`. A
- * method's parameters live in the body its line opens, a local until its
- * block closes. Braces in strings and comments count too: a guess, not a parse.
+ * The declarations the list shows from `localDefinitions(text, at)`: a local
+ * or a parameter hides the others (the nearest in scope wins), else every
+ * declaration of the best kind, such as the overloads of a method.
+ */
+export function shownDefinitions(found) {
+  if (!found.length) return [];
+  return found[0].kind === LOCAL_KIND ? found.slice(0, 1) : found.filter((d) => d.rank === found[0].rank);
+}
+
+/**
+ * Whether the block a declaration line ends in is still open at `to`: a local
+ * lives until its block closes. Braces in strings and comments count too: a
+ * guess, not a parse.
  */
 function open(text, from, to) {
   let depth = 0;
   for (let i = from; i < to; i++) {
     if (text[i] === "{") depth++;
     else if (text[i] === "}" && --depth < 0) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether `to` is in the body of the function whose parameter list holds
+ * `from`. The body can open and close on the declaration's line. A function
+ * without a body (`;`) has none.
+ */
+function inBody(text, from, to) {
+  let i = from, parens = 0;
+  for (; i < to; i++) {
+    if (text[i] === "(") parens++;
+    else if (text[i] === ")" && --parens < 0) break;
+  }
+  if (i >= to) return true;
+  for (i++; i < to && !"{;=".includes(text[i]); i++);
+  if (i >= to || text[i] === ";") return false;
+  return text[i] === "{" ? open(text, i + 1, to) : inExpression(text, i + 1, to);
+}
+
+/**
+ * Whether an expression body that starts at `from` (after `fun f(x: Int) =`)
+ * still runs at `to`. It ends at the first line end outside brackets, unless
+ * the expression goes on: nothing yet after the `=`, a line that ends with an
+ * operator, or a next line that starts with one (`.map { }`, `?: 0`).
+ */
+function inExpression(text, from, to) {
+  let depth = 0, last = "";
+  for (let i = from; i < to; i++) {
+    const ch = text[i];
+    if ("({[".includes(ch)) depth++;
+    else if (")}]".includes(ch) && --depth < 0) return false;
+    if (ch === "\n" && depth === 0) {
+      const next = /\S/.exec(text.slice(i + 1, to))?.[0] ?? "";
+      if (last && !"=+-*/%&|<>.,?:".includes(last) && !".?&|+-*/:".includes(next || " ")) return false;
+    } else if (!/\s/.test(ch)) last = ch;
   }
   return true;
 }

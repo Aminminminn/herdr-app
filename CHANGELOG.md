@@ -11,7 +11,7 @@
   - Herdr draws on the Windows GPU with nothing to set, and starts about 0.8 s faster.
   - Ctrl+V pastes clipboard text at a prompt, as in Windows Terminal. Full-screen programs such as vim still get Ctrl+V.
 - Terminal output and windows without focus draw up to the display rate, about twice as often as before. On battery, windows without focus keep the old rate.
-- The Files preview colors Kotlin. In Java and Kotlin files, Ctrl+click (Cmd+click on macOS) on a name goes to where it is declared, and the back arrow returns.
+- The Files preview colors Kotlin. In Java and Kotlin files, Ctrl+click (Cmd+click on macOS) on a name lists where it is declared, and a click on one goes there. The back arrow returns.
 - Ctrl+F (Cmd+F on macOS) finds text in the Files preview and in mod editors. Enter and Shift+Enter go to the next and previous match, and Escape closes the find bar.
 
 ### Fixed

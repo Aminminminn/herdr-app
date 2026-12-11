@@ -227,6 +227,28 @@ test("Files finds Java declarations in the shown file, in scope", () => {
   expect(definitions.wordAt(JAVA, JAVA.indexOf("return") + 2)).toBeNull();
 });
 
+test("Files keeps a parameter to its function's body, also on one line", () => {
+  const text = `class A {
+  String name;
+  A(String name) { this.name = name; }
+  void f() { print(name); }
+  void g(int a) {}
+  void g(String b) { g(1); }
+  int twice(int n) { return n * 2; }
+  void h() { twice(n); }
+}`;
+  const shown = (word: string, nth: number) =>
+    definitions.shownDefinitions(definitions.localDefinitions(text, clickOn(text, word, nth))).map((d: { line: number }) => d.line);
+  // The constructor's parameter is out of scope in f: the field is meant.
+  expect(shown("name", 4)).toEqual([lineWith(text, "String name;")]);
+  // In the constructor's body, the parameter hides the field.
+  expect(shown("name", 3)).toEqual([lineWith(text, "A(String name)")]);
+  // A call lists every overload.
+  expect(shown("g", 2)).toEqual([lineWith(text, "void g(String b)"), lineWith(text, "void g(int a)")]);
+  // Outside twice, its parameter declares nothing.
+  expect(shown("n", 2)).toEqual([]);
+});
+
 test("Files finds Kotlin declarations in the shown file", () => {
   expect(declaredAt(KOTLIN, "shout", 0)).toBe(lineWith(KOTLIN, "fun User.shout("));
   expect(declaredAt(KOTLIN, "text", 1)).toBe(lineWith(KOTLIN, "val text ="));
@@ -234,6 +256,28 @@ test("Files finds Kotlin declarations in the shown file", () => {
   expect(declaredAt(KOTLIN, "other", 1)).toBe(lineWith(KOTLIN, "fun greet(other"));
   expect(declaredAt(KOTLIN, "User", 3)).toBe(lineWith(KOTLIN, "data class User("));
   expect(declaredAt(KOTLIN, "value", 1)).toBe(lineWith(KOTLIN, "fun User.shout("));
+});
+
+test("Files keeps a Kotlin parameter to an expression body on several lines", () => {
+  const text = `class Shape(val width: Int) {
+    fun area(width: Int, height: Int): Int =
+        width * height
+
+    fun label(width: Int) = when (width) {
+        0 -> "none"
+        else -> "w" + width
+    }
+
+    fun chain(width: Int) = listOf(width)
+        .map { it + width }
+
+    fun other() = width
+}`;
+  expect(declaredAt(text, "width", 2)).toBe(lineWith(text, "fun area("));
+  expect(declaredAt(text, "width", 5)).toBe(lineWith(text, "fun label("));
+  expect(declaredAt(text, "width", 8)).toBe(lineWith(text, "fun chain("));
+  // After the bodies end, their parameters declare nothing: the property is meant.
+  expect(declaredAt(text, "width", 9)).toBe(lineWith(text, "class Shape("));
 });
 
 test("Files tells declarations from calls", () => {

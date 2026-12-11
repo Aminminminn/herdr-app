@@ -1,8 +1,8 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
+import { v_flex, h_flex, Editor, EditorState, ScrollHandle } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props } from "herdr";
-import { LANGUAGES, wordAt, localDefinitions, searchPatterns, rankDefinitions, parseGrep, column } from "./definitions.js";
+import { LANGUAGES, wordAt, localDefinitions, shownDefinitions, searchPatterns, rankDefinitions, parseGrep, column } from "./definitions.js";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
@@ -69,6 +69,8 @@ const lineStart = (text, line) => {
   return offset;
 };
 const target = (match, word) => ({ file: match.path, line: match.line - 1, column: column(match.text, word), length: word.length });
+const KINDS = { type: "type", function: "function", field: "field", local: "local" };
+const PEEK_ROW = 26, PEEK_ROWS = 8;
 
 async function directory(path, on) {
   const windowsDirectory = async () => {
@@ -101,6 +103,10 @@ export default class Files extends View {
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     // Where Ctrl+click came from, for the back button.
     this.history = [];
+    // The list of declarations that Ctrl+click opens over the code.
+    this.peek = null; this.peekFocus = cx.focus_handle(); this.peekScroll = ScrollHandle.new();
+    // Holds the keyboard while a jump loads another file: the code takes it only if it is still there.
+    this.loadFocus = cx.focus_handle();
     this.refresh(cx);
     cx.timer.every(500, cx => this.refreshIfDue(cx));
   }
@@ -246,8 +252,10 @@ export default class Files extends View {
   }
 
   show(path, cx, at = null) {
-    this.code?.release(); this.code = null; this.file = path; this.fileError = null; this.note = null; this.choices = null;
+    this.code?.release(); this.code = null; this.file = path; this.fileError = null; this.peek = null;
     if (!path || !cx) return;
+    // The placeholder that tracks this handle draws in the next frame, so the keyboard does not fall elsewhere.
+    if (at) this.loadFocus.focus();
     const context = this.context, root = this.root, on = this.on;
     cx.spawn(async cx => {
       try {
@@ -259,7 +267,11 @@ export default class Files extends View {
         this.code = EditorState.new({ language: LANG[ext] ?? ext, readonly: true,
           value: text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text,
           syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6, boolean: t.ansi6, operator: t.ansi6 } });
-        if (at) this.reveal(this.code, at, cx, 80);
+        if (at) {
+          // A click elsewhere during the load (a terminal) keeps the keyboard there.
+          if (this.loadFocus.is_focused()) this.code.focus();
+          this.reveal(this.code, at, cx, 80);
+        }
       } catch { if (this.file === path && this.current(context)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
       finally { cx.notify(); }
     });
@@ -279,8 +291,9 @@ export default class Files extends View {
 
   // Shows `at` ({ file, line, column, length }, 0-based) and selects it.
   go(at, cx) {
+    this.peek = null;
     if (at.file === this.file && this.code) {
-      this.note = null; this.choices = null;
+      this.code.focus();
       this.reveal(this.code, at, cx);
     } else {
       this.show(at.file, cx, at);
@@ -309,38 +322,88 @@ export default class Files extends View {
     });
   }
 
-  // Ctrl+click (Cmd+click on macOS) on a name in Java or Kotlin goes to its declaration.
+  // Ctrl+click (Cmd+click on macOS) on a name in Java or Kotlin lists its declarations at the click.
   clicked(event, cx) {
+    // A press on the list never reached the code: its caret is not where the pointer is.
+    const onPeek = this.pressedPeek;
+    this.pressedPeek = false;
+    if (onPeek) return;
     const state = this.code, p = event.local_position, b = event.bounds, m = event.modifiers;
     if (!state || event.click_count !== 1 || !p || !b || p.x < 0 || p.y < 0 || p.x >= b.width || p.y >= b.height) return;
     if (!(window()?.platform === "macos" ? m.platform : m.control) || m.alt || m.shift) return;
     if (!LANGUAGES.has(extension(this.file))) return;
     const range = state.selected_range();
-    if (range.start === range.end) this.findDefinition(state, range.start, cx);
+    // The list opens at the click, in the px the mod writes.
+    const zoom = settings().zoom || 1;
+    if (range.start === range.end) this.findDefinition(state, range.start, { x: p.x / zoom, y: p.y / zoom }, cx);
   }
 
-  findDefinition(state, offset, cx) {
+  // Declarations in the shown file come first: then the other files are not searched.
+  findDefinition(state, offset, anchor, cx) {
     const text = state.value(), at = wordAt(text, offset), file = this.file;
-    this.note = null; this.choices = null;
+    this.peek = null;
     if (!at) return cx.notify();
     const lineOfClick = text.slice(0, at.start).split("\n").length - 1;
     const from = { file, line: lineOfClick, column: at.start - lineStart(text, lineOfClick), length: at.word.length };
-    const local = localDefinitions(text, at)[0];
-    if (local) return this.jump(from, { file, line: local.line, column: local.column, length: at.word.length }, cx);
-    const context = this.context, search = this.search = {};
-    this.note = `Looking for ${at.word}…`;
+    const peek = this.peek = { word: at.word, from, anchor, items: null, status: `Looking for ${at.word}…`, index: 0 };
+    this.focusPeek(peek, cx);
+    const local = shownDefinitions(localDefinitions(text, at));
+    if (local.length) {
+      const lines = text.split("\n");
+      peek.items = local.slice(0, 50).map(d => ({ path: file, line: d.line + 1, text: lines[d.line], kind: d.kind,
+        at: { file, line: d.line, column: d.column, length: at.word.length } }));
+      peek.status = null;
+      return cx.notify();
+    }
+    const context = this.context;
     cx.notify();
     cx.spawn(async cx => {
       try {
         const found = rankDefinitions(await this.grep(searchPatterns(at.word), context), at, file);
-        if (this.search !== search || this.file !== file || !this.current(context)) return;
-        this.note = found.length ? null : `No declaration of ${at.word} in this folder`;
-        if (found.length === 1) this.jump(from, target(found[0], at.word), cx);
-        else if (found.length) this.choices = { word: at.word, from, items: found.slice(0, 50) };
+        if (this.peek !== peek || this.file !== file || !this.current(context)) return;
+        peek.items = found.slice(0, 50).map(m => ({ ...m, at: target(m, at.word) }));
+        peek.status = found.length ? null : `No declaration of ${at.word} in this folder`;
       } catch (e) {
-        if (this.search === search && this.file === file) this.note = `Cannot search this folder: ${e}`;
+        if (this.peek === peek) peek.status = `Cannot search this folder: ${e}`;
       } finally { cx.notify(); }
     });
+  }
+
+  // The list takes the keyboard for the arrow keys, Enter and Escape. The
+  // code's own handling of the click can take it back, so the list takes it
+  // again once it has drawn (`peekView` marks it), within 1 s.
+  focusPeek(peek, cx) {
+    this.peekFocus.focus();
+    cx.spawn(async cx => {
+      for (let tries = 0; tries < 50 && this.peek === peek; tries++) {
+        await cx.sleep(20);
+        if (this.peek === peek && this.peekDrawn === peek) { this.peekFocus.focus(); return; }
+      }
+    });
+  }
+
+  closePeek(cx) {
+    this.peek = null;
+    this.code?.focus();
+    cx.notify();
+  }
+
+  choose(index, cx) {
+    const peek = this.peek, item = peek?.items?.[index];
+    if (item) this.jump(peek.from, item.at, cx);
+  }
+
+  peekKey(e, cx) {
+    const peek = this.peek, count = peek?.items?.length ?? 0;
+    if (!peek) return;
+    if (e.key === "escape") this.closePeek(cx);
+    else if (e.key === "enter") this.choose(peek.index, cx);
+    else if ((e.key === "down" || e.key === "up") && count) {
+      peek.index = (peek.index + (e.key === "down" ? 1 : count - 1)) % count;
+      this.peekScroll.scroll_to_item(peek.index);
+      cx.notify();
+    } else return;
+    cx.stop_propagation();
   }
 
   // Lines that may declare a name, in the Java and Kotlin files under the shown folder.
@@ -355,17 +418,40 @@ export default class Files extends View {
     return parseGrep(r.stdout);
   }
 
-  choiceList(t) {
-    const { word, from, items } = this.choices;
-    return v_flex().id("files-choices").flex_none().max_h(190).overflow_y_scrollbar().p(4).border_b(1).border_color(t.border)
-      .child(h_flex().h(24).flex_none().px(8).items_center().text_size(11).text_color(t.dim)
-        .child(div().flex_1().min_w(0).truncate().child(`${items.length} declarations of ${word}`))
-        .child(div().id("files-choices-close").px(4).cursor_pointer().text_color(t.muted).hover(s => s.text_color(t.foreground))
-          .on_click((_e, cx) => { this.choices = null; cx.notify(); }).child("×")))
-      .children(items.map((m, i) => h_flex().id(`files-choice-${i}`).h(24).flex_none().px(8).gap(8).items_center().rounded(6).cursor_pointer().hover(s => s.bg(t.hover))
-        .on_click((_e, cx) => this.jump(from, target(m, word), cx))
-        .child(div().flex_none().max_w(200).truncate().text_size(12).child(`${m.path.split("/").pop()}:${m.line}`))
-        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(m.text.trim()))));
+  // A small list over the code, below the clicked line, or above it when the
+  // code ends too soon: each declaration's file, line, code and kind.
+  peekView(t) {
+    const peek = this.peek, items = peek.items ?? [], font = settings();
+    this.peekDrawn = peek;
+    const codeWidth = this.codeWidth || 600, codeHeight = this.codeHeight || 400;
+    const width = Math.max(120, Math.min(560, codeWidth - 16));
+    const height = 32 + Math.min(Math.max(items.length, 1), PEEK_ROWS) * PEEK_ROW;
+    const gap = font.font_size * 0.9;
+    const below = peek.anchor.y + gap, above = peek.anchor.y - gap - height;
+    const top = below + height <= codeHeight - 8 || above < 8 ? below : above;
+    const left = Math.max(8, Math.min(peek.anchor.x - 16, codeWidth - width - 8));
+    const title = peek.status ?? `${items.length} ${items.length === 1 ? "declaration" : "declarations"} of ${peek.word}`;
+    return v_flex().id("files-peek").absolute().top(top).left(left).w(width).py(4)
+      .rounded(8).border_1().border_color(t.border).bg(t.popover).shadow_md().text_size(12).text_color(t.foreground)
+      .track_focus(this.peekFocus)
+      .on_key_down((e, cx) => this.peekKey(e, cx))
+      // A press on the list stays on the list; a press anywhere else closes it.
+      .on_mouse_down("left", (_e, cx) => { this.pressedPeek = true; cx.stop_propagation(); })
+      // The wheel over a short list would scroll the code under it.
+      .on_scroll_wheel((_e, cx) => cx.stop_propagation())
+      .on_mouse_down_out((_e, cx) => { this.pressedPeek = false; if (this.peek === peek) { this.peek = null; cx.notify(); } })
+      .child(h_flex().h(24).flex_none().pl(10).pr(4).gap(8).items_center().text_size(11).text_color(t.dim)
+        .child(div().flex_1().min_w(0).truncate().child(title))
+        .child(div().id("files-peek-close").px(6).rounded(4).cursor_pointer().text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => this.closePeek(cx)).child("×")))
+      .child(v_flex().id("files-peek-list").max_h(PEEK_ROWS * PEEK_ROW).overflow_y_scrollbar().track_scroll(this.peekScroll)
+        .children(items.map((m, i) => h_flex().id(`files-peek-${i}`).h(PEEK_ROW).flex_none().px(10).gap(10).items_center().cursor_pointer()
+          .when(i === peek.index, el => el.bg(t.selected))
+          .hover(s => s.bg(t.hover))
+          .on_click((_e, cx) => this.choose(i, cx))
+          .child(div().flex_none().max_w(width * 0.4).truncate().child(`${m.path.split(/[\\/]/).pop()}:${m.line}`))
+          .child(div().flex_1().min_w(0).truncate().font_family(font.font_family).text_color(t.muted).child(m.text.trim()))
+          .child(div().flex_none().text_size(10.5).text_color(t.dim).child(KINDS[m.kind] ?? "")))));
   }
 
   rows(prefix, depth, out, t) {
@@ -401,13 +487,16 @@ export default class Files extends View {
       .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
-      .when(Boolean(this.file) && Boolean(this.note), el => el.child(div().px(14).py(4).flex_none().truncate().text_size(11).text_color(t.dim).child(this.note)))
-      .when(Boolean(this.file) && Boolean(this.choices), el => el.child(this.choiceList(t)))
       .when(Boolean(this.file), el => el.child(this.code
-        ? div().id("files-code").w_full().flex_1().min_h(0).flex().flex_col()
-          .on_size_change(size => { this.codeHeight = size.height / (settings().zoom || 1); })
+        ? div().id("files-code").relative().w_full().flex_1().min_h(0).flex().flex_col()
+          .on_size_change(size => { const zoom = settings().zoom || 1; this.codeWidth = size.width / zoom; this.codeHeight = size.height / zoom; })
           .on_window_mouse_up("left", (e, cx) => this.clicked(e, cx))
           .child(Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0))
-        : div().p(12).text_color(t.dim).child(this.fileError || "Loading file…")));
+          // The list stays where it opened, so it closes when the code scrolls under it. This layer
+          // sees the wheel before the code does and lets it through; the mouse goes through too.
+          .when(Boolean(this.peek), el => el.child(div().id("files-peek-wheel").absolute().inset_0()
+            .on_scroll_wheel((_e, cx) => { if (this.peek) this.closePeek(cx); })))
+          .when(Boolean(this.peek), el => el.child(this.peekView(t)))
+        : div().id("files-loading").p(12).text_color(t.dim).track_focus(this.loadFocus).child(this.fileError || "Loading file…")));
   }
 }

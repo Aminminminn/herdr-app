@@ -219,11 +219,12 @@ Add a layout by writing a new file. The Files panel supports Windows folder path
 parentheses and apostrophes, and preserves Unicode file and folder names
 (including Chinese). Directory links expand as folders; their contents load
 only when expanded. Its preview colors code, Kotlin included. In a Java or
-Kotlin file, Ctrl+click (Cmd+click on macOS) on a name goes to where it is
-declared, found by the shape of the line in the `.java`, `.kt` and `.kts`
-files under the shown folder (`git grep`, else `grep`). Several matches
-show as a list. The back arrow returns. Ctrl+F (Cmd+F on macOS) finds in
-the shown file. For either panel, put `bare` in the layout block's
+Kotlin file, Ctrl+click (Cmd+click on macOS) on a name opens a small list,
+at the click, of where it is declared: in the shown file, else in the
+`.java`, `.kt` and `.kts` files under the shown folder, found by the shape
+of the line (`git grep`, else `grep`). A click on one, or the arrow keys and
+Enter, goes there, and Escape closes the list. The back arrow returns.
+Ctrl+F (Cmd+F on macOS) finds in the shown file. For either panel, put `bare` in the layout block's
 `content.props`. For example,
 `"content": { "mod": "files", "props": { "bare": true } }` drops the
 panel's border, rounded corners and background so the layout's surface
